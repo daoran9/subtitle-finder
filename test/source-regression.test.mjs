@@ -41,7 +41,7 @@ const logger = {
  * 步骤1：验证字幕源没有丢失
  * ================================================================================
  * 目标：
- * 1) 原有九个来源继续留在后端全部源目录
+ * 1) 常规来源继续留在后端全部源目录
  * 2) 指纹、ASSRT 和 SubHD 同时出现在后端和界面选项
  */
 logger.info("开始验证字幕源没有丢失...");
@@ -56,21 +56,21 @@ test("保留原有字幕源并追加新来源", async () => {
   }
 });
 
-// 1.2 核对手动全部搜索实际调度原有九个来源和匿名 ASSRT
-test("手动全部搜索固定启动原有九源、ASSRT 和 SubHD", () => {
+// 1.2 核对手动全部搜索实际调度常规来源和匿名 ASSRT
+test("手动全部搜索固定启动常规来源、ASSRT 和 SubHD", () => {
   const selected = buildSelectedSearchSources({
     source: "all",
     queryVariants: ["Daria S01E01"],
     language: "zh-CN",
   });
   const selectedKeys = selected.map((item) => item.key);
-  assert.deepEqual(selectedKeys.filter((key) => ORIGINAL_SOURCE_KEYS.includes(key)), ORIGINAL_SOURCE_KEYS);
+  assert.deepEqual(selectedKeys.filter((key) => ORIGINAL_SOURCE_KEYS.includes(key)), ORIGINAL_SOURCE_KEYS.filter(key => key !== "addic7ed"));
   assert.ok(selectedKeys.includes("assrt"));
   assert.ok(selectedKeys.includes("subhd"));
 });
 
 // 1.3 核对本地视频只追加指纹来源，Token 不改变来源集合
-test("本地视频和 ASSRT Token 不会替换原有九源", () => {
+test("本地视频和 ASSRT Token 不会替换常规来源", () => {
   const selected = buildSelectedSearchSources({
     source: "all",
     queryVariants: ["Daria S01E01"],
@@ -80,8 +80,8 @@ test("本地视频和 ASSRT Token 不会替换原有九源", () => {
     assrtToken: "test-token",
   });
   const selectedKeys = selected.map((item) => item.key);
-  assert.equal(selectedKeys.length, ORIGINAL_SOURCE_KEYS.length + ADDED_SOURCE_KEYS.length);
-  assert.deepEqual(selectedKeys.filter((key) => ORIGINAL_SOURCE_KEYS.includes(key)), ORIGINAL_SOURCE_KEYS);
+  assert.equal(selectedKeys.length, ORIGINAL_SOURCE_KEYS.length - 1 + ADDED_SOURCE_KEYS.length);
+  assert.deepEqual(selectedKeys.filter((key) => ORIGINAL_SOURCE_KEYS.includes(key)), ORIGINAL_SOURCE_KEYS.filter(key => key !== "addic7ed"));
   for (const key of ADDED_SOURCE_KEYS) assert.ok(selectedKeys.includes(key), `未追加字幕源: ${key}`);
 });
 

@@ -1,4 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
+import { quickSync } from "./cloud-sync.mjs";
+import { app, safeStorage, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access, mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -48,6 +49,7 @@ let runtimeServer = null;
 let runtimeService = null;
 let pendingLaunchTarget = "";
 let activeSubtitleSyncJob = null;
+let lastSyncedCopy = null;
 
 ensureDirectorySync(RUNTIME_DATA_DIR);
 ensureDirectorySync(LOG_DIR_PATH);
@@ -75,7 +77,7 @@ async function bootApp() {
   logger.info("开始启动桌面应用...");
 
   // 1.1 启动内置服务
-  const service = await startServer({ port: 0, dataDir: RUNTIME_DATA_DIR });
+  const service = await startServer({ port: 0, dataDir: RUNTIME_DATA_DIR, secureStorage: safeStorage });
   runtimeServer = service.server;
   runtimeService = service;
 
@@ -333,14 +335,29 @@ ipcMain.handle("subtitle:save", async (event, payload = {}) => {
         logger.info("保存字幕文件完成: 保存目录无效");
         return { saved: false, error: "保存目录无效，请重新选择位置" };
       }
-      await mkdir(downloadDir, { recursive: true });
-      targetPath = await resolveAvailableSubtitlePath(downloadDir, finalFileName);
+      if (preferredBaseName) {
+        // 只比较当前视频同名系列的实际文件，删除过中间版本也能命中。
+        const ext = path.extname(finalFileName);
+        const base = path.basename(finalFileName, ext).toLowerCase();
+        for (const entry of await readdir(downloadDir, { withFileTypes: true })) {
+          const name = entry.name.toLowerCase();
+          if (!entry.isFile() || !name.startsWith(base) || !name.endsWith(ext.toLowerCase())) continue;
+          const suffix = name.slice(base.length, -ext.length);
+          if (suffix && !/^\.v[1-9]\d*$/.test(suffix)) continue;
+          const existing = path.join(downloadDir, entry.name);
+          const info = await stat(existing).catch(() => null);
+          if (info?.size === buffer.length && (await readFile(existing)).equals(buffer)) {
+            return { saved: true, duplicate: true, filePath: existing, fileName: entry.name };
+          }
+        }
+      }
+      targetPath = await writeAvailableSubtitleFile(downloadDir, finalFileName, buffer, preferredBaseName ? payload.version || 1 : 0);
     } else {
       const selected = await dialog.showSaveDialog(owner, {
         title: "保存字幕",
         defaultPath: finalFileName,
         filters: [
-          { name: "字幕文件", extensions: ["srt", "ass", "ssa", "vtt", "sub"] },
+          { name: "字幕文件", extensions: ["srt", "ass", "ssa", "vtt", "sub", "smi", "sami", "ttml", "dfxp"] },
           { name: "所有文件", extensions: ["*"] },
         ],
       });
@@ -349,12 +366,12 @@ ipcMain.handle("subtitle:save", async (event, payload = {}) => {
         return { saved: false };
       }
       targetPath = selected.filePath;
+      await writeFile(targetPath, buffer);
     }
 
-    // 4.5 写入字幕文件
-    await writeFile(targetPath, buffer);
+
     logger.info("保存字幕文件完成", targetPath);
-    return { saved: true, filePath: targetPath };
+    return { saved: true, filePath: targetPath, fileName: path.basename(targetPath) };
   } catch (error) {
     logger.error("保存字幕文件失败", error);
     return { saved: false, error: String(error?.message || error) };
@@ -427,11 +444,19 @@ ipcMain.handle("subtitle:start-sync", async (event, payload = {}) => {
     const sourceFileName = sanitizeWindowsFileName(payload.fileName || "subtitle.srt");
     const preferredBaseName = sanitizeOptionalWindowsBaseName(payload.preferredBaseName || "");
     const downloadDir = String(payload.downloadDir || "").trim();
-    if (!videoPath || !path.isAbsolute(videoPath) || !VIDEO_EXTENSIONS.has(path.extname(videoPath).toLowerCase())) {
-      throw new Error("请先选择有效的本地视频");
+    lastSyncedCopy = null;
+    const reference = payload.reference;
+    const cloud = !reference && payload.cloud;
+    if (reference) {
+      if (typeof reference.text !== "string" || Buffer.byteLength(reference.text) > MAX_SYNC_SUBTITLE_BYTES ||
+          !validateSubtitleText(reference.text, { fileName: reference.name }).valid) throw new Error("参考字幕无效");
+    } else if (!cloud) {
+      if (!videoPath || !path.isAbsolute(videoPath) || !VIDEO_EXTENSIONS.has(path.extname(videoPath).toLowerCase())) {
+        throw new Error("请先选择有效的本地视频");
+      }
+      const videoStat = await stat(videoPath);
+      if (!videoStat.isFile()) throw new Error("本地视频不存在");
     }
-    const videoStat = await stat(videoPath);
-    if (!videoStat.isFile()) throw new Error("本地视频不存在");
     if (!downloadDir || !path.isAbsolute(downloadDir)) throw new Error("请先选择字幕保存位置");
     await mkdir(downloadDir, { recursive: true });
     const subtitleBytes = Buffer.byteLength(subtitleText, "utf8");
@@ -452,8 +477,23 @@ ipcMain.handle("subtitle:start-sync", async (event, payload = {}) => {
     await writeFile(inputPath, subtitleText.replace(/^\uFEFF/, ""), "utf8");
 
     // 4.85.4 启动固定版本 ffsubsync，并立即把任务标识返回前端
+    if (cloud) {
+      const job = { id: jobId, sender: event.sender, jobDirectory, temporaryOutputPath, downloadDir, finalFileName,
+        target: cloud, session: runtimeService.drive115.session?.identity,
+        abort: new AbortController(), bytes: 0, canceled: false, settled: false, lastProgress: 0 };
+      activeSubtitleSyncJob = job;
+      pendingJobDirectory = "";
+      void finishCloudSync(job, tools, payload);
+      return { started: true, jobId };
+    }
+    let referencePath = videoPath;
+    if (reference) {
+      const ext = getSubtitleSyncInputExtension(validateSubtitleText(reference.text, { fileName: reference.name }).format, reference.name);
+      referencePath = path.join(jobDirectory, "reference" + ext);
+      await writeFile(referencePath, reference.text, "utf8");
+    }
     const args = [
-      videoPath,
+      referencePath,
       "-i", inputPath,
       "-o", temporaryOutputPath,
       "--encoding", "utf-8",
@@ -461,7 +501,6 @@ ipcMain.handle("subtitle:start-sync", async (event, payload = {}) => {
       "--ffmpeg-path", tools.ffmpegDirectory,
       "--skip-sync-on-low-quality",
       "--gui-mode",
-      "--vlc-mode",
     ];
     const child = spawn(tools.ffsubsyncPath, args, {
       cwd: jobDirectory,
@@ -474,6 +513,7 @@ ipcMain.handle("subtitle:start-sync", async (event, payload = {}) => {
     });
     const job = {
       id: jobId,
+      target: payload.cloud, session: runtimeService.drive115.session?.identity,
       child,
       sender: event.sender,
       jobDirectory,
@@ -590,38 +630,6 @@ ipcMain.handle("subtitle:open-third-party-licenses", async () => {
 
 logger.info("第三方许可入口绑定完成");
 
-async function resolveAvailableSubtitlePath(directory, fileName) {
-  /*
-   * ================================================================================
-   * 步骤5：生成可用保存路径
-   * ================================================================================
-   * 目标：
-   * 1) 清理 Windows 非法文件名字符
-   * 2) 文件已存在时自动追加序号
-   */
-  logger.info("开始生成可用保存路径...");
-
-  // 5.1 拆分安全文件名
-  const safeFileName = sanitizeWindowsFileName(fileName || "subtitle.srt");
-  const extension = path.extname(safeFileName);
-  const baseName = path.basename(safeFileName, extension) || "subtitle";
-
-  // 5.2 查找未占用路径
-  for (let index = 0; index < 1000; index += 1) {
-    const suffix = index === 0 ? "" : ` (${index})`;
-    const candidate = path.join(directory, `${baseName}${suffix}${extension || ".srt"}`);
-    try {
-      await access(candidate);
-    } catch {
-      logger.info("生成可用保存路径完成", candidate);
-      return candidate;
-    }
-  }
-
-  logger.info("生成可用保存路径完成: fallback");
-  return path.join(directory, `${baseName}-${Date.now()}${extension || ".srt"}`);
-}
-
 async function resolveSubtitleSyncTools() {
   /*
    * ================================================================================
@@ -720,6 +728,60 @@ function sendSubtitleSyncProgress(job, progress, message) {
   sendSubtitleSyncEvent(job, { status: "running", progress: normalizedProgress, message });
 }
 
+// 只允许上传内存中本次校时生成的副本，不接受前端指定的本机文件路径。
+function rememberSyncedCopy(job, buffer) {
+  if (!job.target || !job.session || job.session !== runtimeService.drive115.session?.identity ||
+      job.target.accountId !== runtimeService.drive115.session.id) return {};
+  lastSyncedCopy = { jobId: job.id, target: job.target, session: job.session, sender: job.sender, buffer, fileName: job.finalFileName };
+  return { copyName: job.finalFileName, videoId: job.target.id };
+}
+
+ipcMain.handle("subtitle:save-synced-copy", async (event, id) => {
+  const copy = lastSyncedCopy;
+  const drive = runtimeService.drive115;
+  if (!copy || copy.jobId !== id || copy.sender !== event.sender || copy.session !== drive.session?.identity) {
+    return { error: "校时结果或账号已变化，请重新校时" };
+  }
+  try {
+    const result = await drive.save(copy.target, { fileName: copy.fileName, buffer: copy.buffer }, false, copy.target.accountId);
+    if (lastSyncedCopy === copy) lastSyncedCopy = null;
+    return result;
+  } catch (error) { return { error: error.message }; }
+});
+
+async function finishCloudSync(job, tools, payload) {
+  const send = (status, message, extra = {}) => sendSubtitleSyncEvent(job, {
+    status, message: message + " · 请求 " + (job.bytes / 1048576).toFixed(1) + " MiB",
+    progress: status === "running" ? job.lastProgress : 100, ...extra,
+  });
+  try {
+    const { offset, count, reason, samples } = await quickSync(job, tools, runtimeService.drive115, payload, (progress, message) => {
+      job.lastProgress = progress;
+      send("running", message);
+    });
+    if (job.canceled) return send("canceled", "已取消");
+    const seconds = n => Number.isFinite(n) ? n.toFixed(2) : "—";
+    const comparison = ["偏移秒数（负数为提前） · ffsubsync / Silero", ...samples.map(s =>
+      (s.validation ? "独立复核" : ["前段", "中段", "后段"][s.section / 2]) + " " + s.start + "s · " +
+      (s.incomplete ? "音频不完整" : s.validation ? "Silero " + seconds(s.vad) : seconds(s.ff) + " / " + seconds(s.vad))
+    )].join("\n");
+    if (offset === null) return send("rejected", "可信度不足 · " + reason + "，未保存", { comparison });
+    const confidence = count === 3 ? "可信度高 · 三段一致" : count === 2 ? "两段一致 · 建议抽查" : "语音证据有限";
+    if (Math.abs(offset) < 0.15) return send("completed", confidence + " · 偏移不足 0.15 秒，未另存", { comparison });
+    const buffer = await readFile(job.temporaryOutputPath);
+    if (!validateSubtitleText(buffer.toString("utf8"), { fileName: "result.srt" }).valid) throw new Error("校时输出无效");
+    if (job.canceled) return send("canceled", "已取消");
+    const filePath = await writeAvailableSubtitleFile(job.downloadDir, job.finalFileName, buffer);
+    send("completed", confidence + (offset < 0 ? " · 提前 " : " · 延后 ") + Math.abs(offset).toFixed(2) + " 秒，已另存 " + path.basename(filePath), { filePath, cloud: true, comparison, ...rememberSyncedCopy(job, buffer) });
+  } catch (error) {
+    send(job.canceled ? "canceled" : "failed", job.canceled ? "已取消" : error.message);
+  } finally {
+    job.settled = true;
+    await rm(job.jobDirectory, { recursive: true, force: true }).catch(() => {});
+    if (activeSubtitleSyncJob === job) activeSubtitleSyncJob = null;
+  }
+}
+
 async function finalizeSubtitleSyncJob(job, exitCode, signal) {
   /*
    * ================================================================================
@@ -763,6 +825,9 @@ async function finalizeSubtitleSyncJob(job, exitCode, signal) {
     // 5.7.3 检查进程和输出字幕结构
     if (job.processError) throw job.processError;
     if (exitCode !== 0) throw new Error(buildSubtitleSyncFailureMessage(normalizedLog, exitCode));
+    if (summary.offsetSeconds == null || summary.framerateScale == null || summary.score == null) {
+      throw new Error("未能确认校时质量，未保存字幕");
+    }
     await access(job.temporaryOutputPath).catch(() => {
       throw new Error("自动校时没有生成字幕文件");
     });
@@ -771,6 +836,10 @@ async function finalizeSubtitleSyncJob(job, exitCode, signal) {
     const validation = validateSubtitleText(outputText, { fileName: "output.srt" });
     if (!validation.valid) throw new Error(validation.message || "校时结果不是有效字幕");
 
+    if (Math.abs(summary.offsetSeconds) < 0.15 && summary.framerateScale === 1) {
+      sendSubtitleSyncEvent(job, { status: "completed", progress: 100, message: "偏移不足 0.15 秒，未另存", summary });
+      return;
+    }
     // 5.7.4 只在全部检查通过后写入用户目录
     const finalPath = await writeAvailableSubtitleFile(job.downloadDir, job.finalFileName, outputBuffer);
     sendSubtitleSyncEvent(job, {
@@ -778,6 +847,7 @@ async function finalizeSubtitleSyncJob(job, exitCode, signal) {
       progress: 100,
       message: "校时完成",
       filePath: finalPath,
+      ...rememberSyncedCopy(job, outputBuffer),
       summary,
     });
     logger.info("验收字幕自动校时结果完成", finalPath);
@@ -796,35 +866,35 @@ async function finalizeSubtitleSyncJob(job, exitCode, signal) {
   }
 }
 
-async function writeAvailableSubtitleFile(directory, fileName, buffer) {
+async function writeAvailableSubtitleFile(directory, fileName, buffer, version = 0) {
   /*
    * ================================================================================
-   * 步骤5.75：独占写入校时字幕
+   * 步骤5.75：独占写入字幕
    * ================================================================================
    * 目标：
    * 1) 成功验收前不在保存目录暴露半成品
    * 2) 文件同名时原子选择下一个序号，不覆盖已有字幕
    */
-  logger.info("开始独占写入校时字幕...");
+  logger.info("开始独占写入字幕...");
 
   // 5.75.1 逐个尝试未占用文件名
   const safeFileName = sanitizeWindowsFileName(fileName || "subtitle.synced.srt");
   const extension = path.extname(safeFileName) || ".srt";
   const baseName = path.basename(safeFileName, extension) || "subtitle.synced";
   for (let index = 0; index < 1000; index += 1) {
-    const suffix = index === 0 ? "" : ` (${index})`;
+    const suffix = version > 0 && version + index > 1 ? `.v${version + index}` : index ? ` (${index})` : "";
     const candidate = path.join(directory, `${baseName}${suffix}${extension}`);
     let handle = null;
     try {
       handle = await open(candidate, "wx");
       await handle.writeFile(buffer);
       await handle.close();
-      logger.info("独占写入校时字幕完成", candidate);
+      logger.info("独占写入字幕完成", candidate);
       return candidate;
     } catch (error) {
       await handle?.close().catch(() => {});
       if (error?.code === "EEXIST") continue;
-      await rm(candidate, { force: true }).catch(() => {});
+      if (handle) await rm(candidate, { force: true }).catch(() => {});
       throw error;
     }
   }
@@ -844,6 +914,7 @@ async function terminateSubtitleSyncProcess(job) {
   logger.info("开始终止字幕自动校时进程...", job.id);
 
   // 5.8.1 优先使用 Windows 进程树终止
+  job.abort?.abort();
   const pid = Number(job.child?.pid || 0);
   if (pid > 0 && process.platform === "win32") {
     await execFileAsync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
@@ -925,7 +996,10 @@ async function scanVideoFiles(directory, options = {}) {
     parentNames: [path.basename(directory), path.basename(path.dirname(directory))],
     inheritedNfoMetadata: null,
   }];
-  while (stack.length && results.length < MAX_VIDEO_SCAN_COUNT) {
+  const first = Math.max(1, Math.trunc(Number(options.scanRules?.start) || 1));
+  const count = Math.min(MAX_VIDEO_SCAN_COUNT, Math.max(1, Math.trunc(Number(options.scanRules?.end) || first + MAX_VIDEO_SCAN_COUNT - 1) - first + 1));
+  let position = 0;
+  while (stack.length && results.length < count) {
     const current = stack.pop();
     let entries = [];
     try {
@@ -937,9 +1011,12 @@ async function scanVideoFiles(directory, options = {}) {
 
     // 6.2 收集当前目录字幕和 NFO，供视频逐项匹配
     entries.sort((left, right) => left.name.localeCompare(right.name, "zh-CN", { numeric: true, sensitivity: "base" }));
-    const subtitleNames = entries
-      .filter((entry) => entry.isFile() && SUBTITLE_EXTENSIONS.has(path.extname(entry.name).toLowerCase()))
-      .map((entry) => entry.name);
+    const subtitleNames = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !SUBTITLE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
+      const info = await stat(path.join(current.directory, entry.name)).catch(() => null);
+      if (info?.size !== 0) subtitleNames.push(entry.name);
+    }
     const nfoFiles = await readDirectoryNfoFiles(current.directory, entries);
     const seriesMetadata = mergeNfoMetadata(current.inheritedNfoMetadata, nfoFiles.get("tvshow.nfo"));
     const directoryMetadata = mergeNfoMetadata(seriesMetadata, nfoFiles.get("movie.nfo"));
@@ -960,7 +1037,7 @@ async function scanVideoFiles(directory, options = {}) {
       }
       if (!entry.isFile() || !VIDEO_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
       if (requestedVideoKey && path.resolve(fullPath).toLowerCase() !== requestedVideoKey) continue;
-      if (excludeVideo(relativePath)) continue;
+      if (excludeVideo(relativePath) || ++position < first) continue;
       const sameNameNfo = nfoFiles.get(`${path.basename(entry.name, path.extname(entry.name)).toLowerCase()}.nfo`);
       const nfoMetadata = mergeNfoMetadata(directoryMetadata, sameNameNfo);
       const media = analyzeMediaFile(entry.name, { parentNames: current.parentNames, nfoMetadata });
@@ -975,7 +1052,7 @@ async function scanVideoFiles(directory, options = {}) {
         existingSubtitles,
         nfoMetadata: media.nfoMetadata || null,
       });
-      if (results.length >= MAX_VIDEO_SCAN_COUNT) break;
+      if (results.length >= count) break;
     }
   }
 

@@ -26,6 +26,9 @@ test("搜索缓存重启后仍可读取且 Token 请求不落盘", async () => {
     await store.initialize();
     await store.setSearch("normal", { internalResults: [{ source: "thunder", title: "Daria" }] }, { ttlMs: 60000 });
     await store.setSearch("private", { internalResults: [{ source: "assrt", assrtToken: "private-token" }] }, { ttlMs: 60000 });
+    await store.setSearch("cookie", { headers: { Cookie: "qa-cookie-value" } }, { ttlMs: 60000 });
+    await store.setSearch("signed", { downloadUrl: "https://example.test/file?Signature=qa-signature" }, { ttlMs: 60000 });
+    await assert.rejects(() => store.writeBatchState({ videoFiles: [{ path: "a", headers: { "Set-Cookie": "qa-cookie-value" } }] }), /无效/);
     await store.setSearch("private-fallback", { internalResults: [{ source: "assrt", title: "Daria web result" }] }, { ttlMs: 60000, persist: false });
     assert.equal(store.getSearch("private").value.internalResults[0].source, "assrt");
     assert.equal(store.getSearch("private-fallback").value.internalResults[0].title, "Daria web result");
@@ -37,7 +40,7 @@ test("搜索缓存重启后仍可读取且 Token 请求不落盘", async () => {
     assert.equal(restored.getSearch("private"), null);
     assert.equal(restored.getSearch("private-fallback"), null);
     const persistedCache = await readFile(path.join(directory, "search-cache.json"), "utf8");
-    assert.doesNotMatch(persistedCache, /private-token|Daria web result/);
+    assert.doesNotMatch(persistedCache, /private-token|Daria web result|qa-cookie-value|qa-signature/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -71,12 +74,15 @@ test("批量任务中断后恢复为等待继续", async () => {
         status: "searching",
         message: "正在搜索",
         automaticSavedHashes: ["a".repeat(64), "invalid"],
+        duplicateCount: 1,
         retryCount: 2,
       }],
       batchStatus: "running",
       namingPreset: "jellyfin",
       batchConcurrency: 3,
       batchSaveCount: 3,
+      batchMode: "single",
+      skipPolicy: "chinese",
       language: "zh-CN",
     });
 
@@ -85,10 +91,13 @@ test("批量任务中断后恢复为等待继续", async () => {
     assert.equal(restored.batchStatus, "paused");
     assert.equal(restored.batchTasks[0].status, "pending");
     assert.equal(restored.batchTasks[0].retryCount, 2);
+    assert.equal(restored.batchTasks[0].duplicateCount, 1);
     assert.deepEqual(restored.batchTasks[0].automaticSavedHashes, ["a".repeat(64)]);
     assert.match(restored.batchTasks[0].message, /中断/);
     assert.equal(restored.namingPreset, "jellyfin");
     assert.equal(restored.batchSaveCount, 3);
+    assert.equal(restored.batchMode, "single");
+    assert.equal(restored.skipPolicy, "chinese");
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

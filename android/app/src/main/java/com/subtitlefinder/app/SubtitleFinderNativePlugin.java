@@ -1,6 +1,17 @@
 package com.subtitlefinder.app;
 
 import android.app.Activity;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import java.security.KeyStore;
+import java.security.SecureRandom;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import net.hampoelz.capacitor.nodejs.NodeJS;
+import net.hampoelz.capacitor.nodejs.NodeJSPlugin;
+import org.json.JSONObject;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.media.MediaExtractor;
@@ -42,13 +53,52 @@ import org.xmlpull.v1.XmlPullParser;
 
 @CapacitorPlugin(name = "SubtitleFinderNative")
 public class SubtitleFinderNativePlugin extends Plugin {
+    // 将解封后的数据密钥直接交给进程内 Node，不经过 WebView 和本地 HTTP。
+    @PluginMethod
+    public void unlockDriveVault(PluginCall call) {
+        if (Build.VERSION.SDK_INT < 23) { call.resolve(); return; }
+        try {
+            String alias = "SubtitleFinder115";
+            KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            if (!store.containsAlias(alias)) {
+                KeyGenerator gen = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+                gen.init(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
+                gen.generateKey();
+            }
+            SecretKey key = (SecretKey)store.getKey(alias, null);
+            android.content.SharedPreferences prefs = getContext().getSharedPreferences(alias, 0);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            String wrapped = prefs.getString("wrapped", null);
+            byte[] bytes;
+            if (wrapped == null) {
+                bytes = new byte[32];
+                new SecureRandom().nextBytes(bytes);
+                cipher.init(Cipher.ENCRYPT_MODE, key);
+                if (!prefs.edit().putString("iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
+                    .putString("wrapped", Base64.encodeToString(cipher.doFinal(bytes), Base64.NO_WRAP)).commit()) {
+                    call.reject("设备安全存储不可用"); return;
+                }
+            } else {
+                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, Base64.decode(prefs.getString("iv", ""), Base64.NO_WRAP)));
+                bytes = cipher.doFinal(Base64.decode(wrapped, Base64.NO_WRAP));
+            }
+            NodeJSPlugin plugin = (NodeJSPlugin)getBridge().getPlugin("NodeJS").getInstance();
+            JSONObject event = new JSONObject().put("event", "subtitle-finder:vault")
+                .put("payload", new org.json.JSONArray().put(Base64.encodeToString(bytes, Base64.NO_WRAP)).toString());
+            if (!new NodeJS(plugin).SendEventMessage(event)) { call.reject("内置服务未就绪"); return; }
+            call.resolve();
+        } catch (Exception error) { call.reject("设备安全存储不可用"); }
+    }
+
     private static final String TAG = "SubtitleFinderNative";
     private static final int MAX_VIDEO_SCAN_COUNT = 500;
     private static final Set<String> VIDEO_EXTENSIONS = new HashSet<>(
         Arrays.asList(".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts")
     );
     private static final Set<String> SUBTITLE_EXTENSIONS = new HashSet<>(
-        Arrays.asList(".srt", ".ass", ".ssa", ".vtt", ".sub")
+        Arrays.asList(".srt", ".ass", ".ssa", ".vtt", ".sub", ".smi", ".sami", ".ttml", ".dfxp", ".sup")
     );
     private static final StepLogger logger = new StepLogger();
 
@@ -66,6 +116,11 @@ public class SubtitleFinderNativePlugin extends Plugin {
 
         // 1.1 创建系统目录选择 Intent
         Intent intent = createTreeIntent(true, Environment.DIRECTORY_DOCUMENTS);
+        String path = call.getString("videoPath", "");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !path.isEmpty()) {
+            Uri parent = localVideoParent(Uri.parse(path));
+            if (parent != null) intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, parent);
+        }
 
         // 1.2 打开目录选择页面
         startActivityForResult(call, intent, "handleDownloadTree");
@@ -155,7 +210,9 @@ public class SubtitleFinderNativePlugin extends Plugin {
                 JSArray legacyRules = call.getArray("excludeRules");
                 List<ScanExclusionRule> folderRules = compileScanExclusionRules(call.getArray("scanFolderExclusionRules", legacyRules));
                 List<ScanExclusionRule> videoRules = compileScanExclusionRules(call.getArray("scanVideoExclusionRules", legacyRules));
-                JSArray files = scanVideoFiles(directory, folderRules, videoRules);
+                int first = Math.max(1, call.getInt("start", 1));
+                int count = Math.max(1, Math.min(MAX_VIDEO_SCAN_COUNT, call.getInt("end", first + 499) - first + 1));
+                JSArray files = scanVideoFiles(directory, folderRules, videoRules, first, count);
                 JSObject response = new JSObject();
                 response.put("selected", true);
                 response.put("directory", treeUri.toString());
@@ -284,7 +341,7 @@ public class SubtitleFinderNativePlugin extends Plugin {
             }
 
             // 3.3 打开授权目录
-            DocumentFile directory = DocumentFile.fromTreeUri(getContext(), Uri.parse(treeUriText));
+            DocumentFile directory = resolveSaveDirectory(Uri.parse(treeUriText), call.getString("relativePath", ""));
             if (directory == null || !directory.canWrite()) {
                 resolveSaveError(call, "保存位置失效，请重新选择");
                 logger.info("写入字幕文件完成: directory invalid");
@@ -292,30 +349,36 @@ public class SubtitleFinderNativePlugin extends Plugin {
             }
 
             // 3.4 创建不重名文件并写入字节
-            String targetName = resolveAvailableFileName(directory, fileName);
+            byte[] bytes = Base64.decode(base64Text, Base64.DEFAULT);
+            int version = call.getInt("version", 0);
+            if (version > 0) {
+                DocumentFile match = findIdenticalSubtitle(directory, fileName, bytes);
+                if (match != null) {
+                    resolveSavedFile(call, match, match.getName(), true);
+                    return;
+                }
+            }
+            String targetName = resolveAvailableFileName(directory, fileName, version);
             DocumentFile targetFile = createExactSubtitleFile(directory, targetName, mimeType);
             if (targetFile == null || targetFile.getUri() == null) {
                 resolveSaveError(call, "创建字幕文件失败");
                 logger.info("写入字幕文件完成: create failed");
                 return;
             }
-            byte[] bytes = Base64.decode(base64Text, Base64.DEFAULT);
             ContentResolver resolver = getContext().getContentResolver();
             try (OutputStream outputStream = resolver.openOutputStream(targetFile.getUri())) {
                 if (outputStream == null) {
+                    targetFile.delete();
                     resolveSaveError(call, "打开字幕文件失败");
                     logger.info("写入字幕文件完成: stream missing");
                     return;
                 }
                 outputStream.write(bytes);
+            } catch (Exception failure) {
+                targetFile.delete();
+                throw failure;
             }
-
-            // 3.5 返回保存结果
-            JSObject response = new JSObject();
-            response.put("saved", true);
-            response.put("fileName", targetFile.getName() == null ? targetName : targetFile.getName());
-            response.put("filePath", targetFile.getUri().toString());
-            call.resolve(response);
+            resolveSavedFile(call, targetFile, targetName, false);
             logger.info("写入字幕文件完成: " + (targetFile.getName() == null ? targetName : targetFile.getName()));
         } catch (Exception error) {
             resolveSaveError(call, "保存失败: " + error.getMessage());
@@ -332,7 +395,7 @@ public class SubtitleFinderNativePlugin extends Plugin {
      * 2) 收集常见视频扩展名并生成字幕搜索词
      * 3) 返回父目录和同目录字幕名，交给共享前端统一解析媒体身份
      */
-    private JSArray scanVideoFiles(DocumentFile directory, List<ScanExclusionRule> folderRules, List<ScanExclusionRule> videoRules) {
+    private JSArray scanVideoFiles(DocumentFile directory, List<ScanExclusionRule> folderRules, List<ScanExclusionRule> videoRules, int first, int count) {
         logger.info("开始扫描视频文件...");
 
         // 4.1 校验目录
@@ -347,16 +410,20 @@ public class SubtitleFinderNativePlugin extends Plugin {
         List<String> rootParentNames = new ArrayList<>();
         if (directory.getName() != null) rootParentNames.add(directory.getName());
         stack.push(new DirectoryScanTarget(directory, rootParentNames, null, ""));
-        while (!stack.isEmpty() && results.length() < MAX_VIDEO_SCAN_COUNT) {
+        int position = 0;
+        while (!stack.isEmpty() && results.length() < count) {
             DirectoryScanTarget current = stack.pop();
             DocumentFile[] children = current.directory.listFiles();
+            Map<DocumentFile, String> names = new java.util.HashMap<>();
+            for (DocumentFile child : children) names.put(child, child == null ? "" : String.valueOf(child.getName()));
+            Arrays.sort(children, (a, b) -> names.get(a).compareTo(names.get(b)));
 
             // 4.3 收集当前目录已有字幕名
             List<String> subtitleNames = new ArrayList<>();
             for (DocumentFile child : children) {
                 if (child == null || !child.isFile()) continue;
                 String childName = child.getName();
-                if (isSubtitleFile(childName)) subtitleNames.add(childName);
+                if (isSubtitleFile(childName) && !isEmptySubtitle(child)) subtitleNames.add(childName);
             }
 
             // 4.4 读取当前目录 NFO，并继承剧集根目录元数据
@@ -382,7 +449,7 @@ public class SubtitleFinderNativePlugin extends Plugin {
                 String name = child.getName();
                 if (!isVideoFile(name)) continue;
                 String relativePath = joinRelativePath(current.relativePath, name);
-                if (shouldExcludeScanPath(relativePath, videoRules)) continue;
+                if (shouldExcludeScanPath(relativePath, videoRules) || ++position < first) continue;
                 String nfoName = stripExtension(name).toLowerCase(Locale.ROOT) + ".nfo";
                 JSObject nfoMetadata = mergeNfoMetadata(directoryMetadata, nfoFiles.get(nfoName));
                 JSObject item = new JSObject();
@@ -400,12 +467,53 @@ public class SubtitleFinderNativePlugin extends Plugin {
                 item.put("embeddedSubtitles", embedded.optJSONArray("embeddedSubtitles"));
                 item.put("videoDurationMs", embedded.optLong("videoDurationMs", 0L));
                 results.put(item);
-                if (results.length() >= MAX_VIDEO_SCAN_COUNT) break;
+                if (results.length() >= count) break;
             }
         }
 
         logger.info("扫描视频文件完成, 数量: " + results.length());
         return results;
+    }
+
+    // 只有系统本地存储提供方的文档 ID 能按路径推导父目录。
+    private Uri localVideoParent(Uri file) {
+        if (!"com.android.externalstorage.documents".equals(file.getAuthority())
+                || !DocumentsContract.isDocumentUri(getContext(), file)) return null;
+        String id = DocumentsContract.getDocumentId(file);
+        int slash = id.lastIndexOf('/');
+        if (slash < 0) return null;
+        return DocumentsContract.buildDocumentUri(file.getAuthority(), id.substring(0, slash));
+    }
+
+    private void attachGrantedParent(JSObject item, Uri video) {
+        Uri parent = localVideoParent(video);
+        if (parent == null) return;
+        String id = DocumentsContract.getDocumentId(parent);
+        for (android.content.UriPermission grant : getContext().getContentResolver().getPersistedUriPermissions()) {
+            Uri tree = grant.getUri();
+            if (!grant.isWritePermission() || !grant.isReadPermission()
+                    || !parent.getAuthority().equals(tree.getAuthority())
+                    || !"tree".equals(tree.getPathSegments().get(0))) continue;
+            String root = DocumentsContract.getTreeDocumentId(tree);
+            String prefix = root.endsWith(":") ? root : root + "/";
+            if (!id.equals(root) && !id.startsWith(prefix)) continue;
+            item.put("targetDirectory", DocumentsContract.buildDocumentUriUsingTree(tree, id).toString());
+            if (!id.equals(root)) item.put("relativePath", id.substring(prefix.length()) + "/" + item.getString("name"));
+            return;
+        }
+    }
+
+    private DocumentFile resolveSaveDirectory(Uri uri, String relativePath) {
+        // DocumentFile 1.0.1 从树 URI 打开的是授权根目录。逐层定位并核对扫描时的子目录。
+        DocumentFile dir = DocumentFile.fromTreeUri(getContext(), uri);
+        if (dir == null || !DocumentsContract.isDocumentUri(getContext(), uri) || uri.equals(dir.getUri())) return dir;
+        int slash = relativePath.lastIndexOf('/');
+        if (slash < 0) return null;
+        for (String part : relativePath.substring(0, slash).split("/")) {
+            dir = dir.findFile(part);
+            if (dir == null || !dir.isDirectory()) return null;
+        }
+        return uri.equals(dir.getUri()) ? dir : null;
     }
 
     private JSObject buildSingleVideoItem(DocumentFile videoFile) {
@@ -425,6 +533,7 @@ public class SubtitleFinderNativePlugin extends Plugin {
         item.put("name", name);
         item.put("path", videoFile.getUri().toString());
         item.put("relativePath", name);
+        attachGrantedParent(item, videoFile.getUri());
         item.put("query", buildVideoSearchQuery(name));
         item.put("parentNames", new JSArray());
         item.put("subtitleNames", new JSArray());
@@ -901,7 +1010,44 @@ public class SubtitleFinderNativePlugin extends Plugin {
         return query.length() == 0 ? baseName : query;
     }
 
-    private String resolveAvailableFileName(DocumentFile directory, String fileName) {
+    private void resolveSavedFile(PluginCall call, DocumentFile file, String name, boolean duplicate) {
+        JSObject response = new JSObject();
+        response.put("saved", true);
+        response.put("duplicate", duplicate);
+        response.put("fileName", file.getName() == null ? name : file.getName());
+        response.put("filePath", file.getUri().toString());
+        call.resolve(response);
+    }
+
+    private DocumentFile findIdenticalSubtitle(DocumentFile directory, String name, byte[] bytes) throws java.io.IOException {
+        String base = stripExtension(name);
+        String ext = getExtension(name);
+        byte[] chunk = new byte[8192];
+        for (DocumentFile file : directory.listFiles()) {
+            String candidate = file.getName();
+            if (candidate == null || !candidate.startsWith(base) || !candidate.endsWith(ext)
+                    || candidate.length() < base.length() + ext.length()) continue;
+            String suffix = candidate.substring(base.length(), candidate.length() - ext.length());
+            if (!suffix.isEmpty() && !suffix.matches("\\.v[1-9]\\d*")) continue;
+            if (!file.isFile() || file.length() != bytes.length) continue;
+            try (InputStream input = getContext().getContentResolver().openInputStream(file.getUri())) {
+                if (input == null) continue;
+                int offset = 0;
+                while (offset < bytes.length) {
+                    int count = input.read(chunk, 0, Math.min(chunk.length, bytes.length - offset));
+                    if (count <= 0) break;
+                    int i = 0;
+                    while (i < count && chunk[i] == bytes[offset + i]) i++;
+                    if (i != count) break;
+                    offset += count;
+                }
+                if (offset == bytes.length && input.read() == -1) return file;
+            }
+        }
+        return null;
+    }
+
+    private String resolveAvailableFileName(DocumentFile directory, String fileName, int version) {
         logger.info("开始生成可用字幕文件名...");
 
         // 6.3 自动追加序号避免覆盖已有文件
@@ -910,7 +1056,8 @@ public class SubtitleFinderNativePlugin extends Plugin {
         if (baseName.length() == 0) baseName = "subtitle";
         if (extension.length() == 0) extension = ".srt";
         for (int index = 0; index < 1000; index += 1) {
-            String suffix = index == 0 ? "" : " (" + index + ")";
+            String suffix = version > 0 && version + index > 1 ? ".v" + (version + index)
+                    : index == 0 ? "" : " (" + index + ")";
             String candidate = baseName + suffix + extension;
             if (directory.findFile(candidate) == null) {
                 logger.info("生成可用字幕文件名完成: " + candidate);
@@ -926,6 +1073,16 @@ public class SubtitleFinderNativePlugin extends Plugin {
     private boolean isVideoFile(String fileName) {
         // 6.4 判断是否为常见视频扩展名
         return VIDEO_EXTENSIONS.contains(getExtension(fileName).toLowerCase(Locale.ROOT));
+    }
+
+    private boolean isEmptySubtitle(DocumentFile file) {
+        // DocumentFile.length() also returns zero when the provider omits the size.
+        try (android.database.Cursor cursor = getContext().getContentResolver().query(
+                file.getUri(), new String[]{android.provider.OpenableColumns.SIZE}, null, null, null)) {
+            return cursor != null && cursor.moveToFirst() && !cursor.isNull(0) && cursor.getLong(0) == 0;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
 
     private boolean isSubtitleFile(String fileName) {

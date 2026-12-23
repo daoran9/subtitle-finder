@@ -72,8 +72,8 @@ android\keystores\subtitle-finder-release.jks
 - 包内包含 `armeabi-v7a`、`arm64-v8a`、`x86`、`x86_64` 原生库。
 - 手机需要允许安装未知来源应用。
 - 搜索、预览、下载依赖网络访问字幕源。
-- 下载字幕前需要在系统弹窗里选择保存文件夹。
-- 扫描本地视频前需要在系统弹窗里选择视频文件夹。
+- 扫描本地视频时，在系统选择器中授权视频文件夹。单份和多选下载默认保存到各视频所在的子目录。
+- 单选视频时，应用会尝试复用已有目录授权。只有读取权限时，首次下载需授权保存目录。取消授权不会写入文件。
 - 目录访问使用 Android Storage Access Framework，不申请全盘存储权限。
 
 ## 本机测试注意
@@ -86,4 +86,4 @@ debug 包和 release 包签名不同，不能互相覆盖安装。
 
 - Android 版依赖系统文件夹授权。不同手机文件管理器界面可能不同。
 - 调试 APK 使用调试签名，不适合直接给普通用户安装。
-- `capacitor-nodejs` 内置 Node 12.19，所以服务端要先打包成 `public\nodejs\server.cjs`。
+- `capacitor-nodejs` 内置 Node 12.19，所以服务端要先打包成 `public\nodejs\server-alt.cjs`。

@@ -1,7 +1,9 @@
 import { extractAvIdentity } from "./av-identity.js";
 
 export const VIDEO_EXTENSIONS = new Set([".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts"]);
-export const SUBTITLE_EXTENSIONS = new Set([".srt", ".ass", ".ssa", ".vtt", ".sub"]);
+export const TEXT_SUBTITLE_EXTENSIONS = [".srt", ".ass", ".ssa", ".vtt", ".sub", ".smi", ".sami", ".ttml", ".dfxp"];
+// VobSub 的 IDX 必须搭配同名 SUB，按 SUB 计一份，单独 IDX 不跳过视频。
+export const SUBTITLE_EXTENSIONS = new Set([...TEXT_SUBTITLE_EXTENSIONS, ".sup"]);
 
 export function formatMediaDuration(milliseconds) {
   const totalSeconds = Math.round(Number(milliseconds) / 1000);
@@ -213,26 +215,33 @@ export function findExistingSubtitles(videoFileName, subtitleFileNames, options 
   return createExistingSubtitleMatcher(subtitleFileNames, options)(videoFileName);
 }
 
+function discNumber(stem) {
+  const part = stem.match(/(?:^|[.\s_()[\]-])(?:CD|DIS[CK]|PART|PT)[.\s_-]*0*(\d{1,3})(?=$|[.\s_()[\]-])/i);
+  return part ? Number(part[1]) : null;
+}
+
 export function createExistingSubtitleMatcher(subtitleFileNames, options = {}) {
   const subtitles = (Array.isArray(subtitleFileNames) ? subtitleFileNames : [])
     .filter((name) => SUBTITLE_EXTENSIONS.has(getExtension(name).toLowerCase()))
     .map((name) => {
       const stem = stripExtension(getFileName(name));
-      return { name, stem, comparableStem: normalizeComparableText(stripSubtitleQualifiers(stem)), media: analyzeMediaFile(name, options) };
+      return { name, stem, disc: discNumber(stem), comparableStem: normalizeComparableText(stripSubtitleQualifiers(stem)), media: analyzeMediaFile(name, options) };
     });
 
   return (videoFileName) => {
     const video = analyzeMediaFile(videoFileName, options);
     const videoStem = stripExtension(getFileName(videoFileName));
     const normalizedVideoStem = normalizeComparableText(videoStem);
-    const matches = subtitles.filter(({ stem, comparableStem, media: subtitle }) => {
+    const disc = discNumber(videoStem);
+    const matches = subtitles.filter(({ stem, disc: subtitleDisc, comparableStem, media: subtitle }) => {
+      if (disc !== subtitleDisc) return false;
+      if ((video.episodeEnd || null) !== (subtitle.episodeEnd || null)) return false;
       if (video.catalogKey && subtitle.catalogKey) return video.catalogKey === subtitle.catalogKey;
       if (isDirectSubtitleNameMatch(videoStem, stem)) return true;
       if (video.catalogKey) return false;
       if (video.mediaType === "episode") {
         if (subtitle.mediaType !== "episode") return false;
         if (video.season !== subtitle.season || video.episode !== subtitle.episode) return false;
-        if (video.episodeEnd && subtitle.episodeEnd && video.episodeEnd !== subtitle.episodeEnd) return false;
         if (!video.title || !subtitle.title) return true;
         return titlesReferToSameMedia(video.title, subtitle.title);
       }

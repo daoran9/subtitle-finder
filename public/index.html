@@ -49,10 +49,10 @@
               <label>
                 字幕源
                 <select id="sourceSelect" name="source">
-                  <option value="all">全部</option>
+                  <option value="all">综合搜索</option>
                   <option value="thunder">迅雷字幕</option>
-                  <option value="shooter">射手网指纹（本地视频）</option>
-                  <option value="thunder-fingerprint">迅雷指纹（本地视频）</option>
+                  <option value="shooter">射手网指纹（本地或 115 视频）</option>
+                  <option value="thunder-fingerprint">迅雷指纹（本地或 115 视频）</option>
                   <option value="assrt">ASSRT</option>
                   <option value="subhd">SubHD</option>
                   <option value="subtitlecat">SubtitleCat</option>
@@ -60,7 +60,7 @@
                   <option value="subf2m">Subf2m</option>
                   <option value="moviesubtitles">MovieSubtitles</option>
                   <option value="tvsubtitles">TVSubtitles</option>
-                  <option value="addic7ed">Addic7ed</option>
+                  <option value="addic7ed">Addic7ed（仅单独查询）</option>
                   <option value="avsubtitles">AVSubtitles</option>
                   <option value="aiyi">爱译网</option>
                 </select>
@@ -98,6 +98,12 @@
                 <button id="drive115Button" type="button">115</button>
               </div>
             </div>
+            <details class="scan-range"><summary>本地扫描范围 · 每批最多 500 部</summary>
+              <label>从 <input type="number" id="localStart" min="1" max="99999999" value="1"></label>
+              <label>到 <input type="number" id="localEnd" min="1" placeholder="自动"></label>
+              <button id="nextRange" type="button">下一段</button>
+              <p class="muted">按排除规则过滤后的扫描顺序计数。设好范围后点「文件夹」。</p>
+            </details>
             <div id="videoScanMeta" class="video-scan-meta" hidden>
               <span id="videoScanSummary"></span>
               <label>
@@ -108,7 +114,7 @@
             <div id="videoList" class="video-list">
               <span class="muted">未选择</span>
             </div>
-            <div id="videoListPagination" class="video-list-pagination" aria-label="115 视频列表分页" hidden>
+            <div id="videoListPagination" class="video-list-pagination" aria-label="视频列表分页" hidden>
               <button id="videoListPrevious" class="secondary-button" type="button">上一页</button>
               <span id="videoListPage"></span>
               <button id="videoListNext" class="secondary-button" type="button">下一页</button>
@@ -116,16 +122,6 @@
             <button id="restoreBatchButton" class="secondary-button" type="button" hidden>恢复上一批</button>
             <div id="batchPanel" class="batch-panel" hidden>
               <div class="batch-settings">
-                <label id="batchNamingPreset">
-                  命名
-                  <select id="namingPresetSelect">
-                    <option value="media-server">通用</option>
-                    <option value="emby">Emby</option>
-                    <option value="jellyfin">Jellyfin</option>
-                    <option value="plex">Plex</option>
-                    <option value="same-name">视频同名</option>
-                  </select>
-                </label>
                 <label>
                   并发
                   <select id="batchConcurrencySelect">
@@ -158,6 +154,15 @@
               <label id="batchIncludeLabel" class="batch-include" hidden>
                 <input id="batchIncludeExisting" type="checkbox" /> 包含已有字幕的视频
               </label>
+              <div class="batch-settings batch-filter">
+                <label>跳过
+                  <select id="skipPolicy"><option value="any">已有字幕</option><option value="external">已有外挂字幕</option><option value="chinese">明确标注中文</option></select>
+                </label>
+                <label>结果
+                  <select id="resultFilter"><option value="">全部</option><option value="failed">执行失败</option><option value="network">来源异常</option><option value="filtered">被过滤</option><option value="empty">未找到</option><option value="saved">已保存</option></select>
+                </label>
+                <button id="exportMissing" type="button">导出缺字幕清单</button>
+              </div>
               <div class="batch-actions">
                 <button id="startBatchButton" type="button">查找候选</button>
                 <button id="pauseBatchButton" type="button" disabled>暂停</button>
@@ -236,8 +241,15 @@
             </div>
           </header>
 
+          <div id="syncOptions" hidden>
+            <button type="button" id="pinReference">用当前预览作参考</button>
+            <button type="button" id="clearReference" hidden>清除参考</button>
+            <span id="referenceLabel"></span>
+            <label id="cloudTraffic" hidden>115 快速校时上限 <input type="number" id="syncBudget" min="16" max="2048" value="500" style="width:5em"> MiB · 另存本地</label>
+          </div>
           <div id="syncProgress" class="sync-progress" aria-live="polite" hidden>
             <progress max="100" value="0"></progress>
+            <button id="saveSyncedCopy" type="button" hidden>校时副本存到 115</button>
             <span id="syncStatus">等待校时</span>
           </div>
 
@@ -278,7 +290,13 @@
           <div id="drive115LoginPanel">
             <label>登录端 <select id="drive115App" aria-label="115 登录端"></select></label>
             <button id="drive115Login" type="button">生成二维码</button>
-            <p class="muted">同一登录端可能影响该端已有登录；账号仅在本次运行有效。</p>
+            <p><label><input type="checkbox" id="driveRemember" disabled /> 记住登录（本机加密）</label></p>
+            <details><summary>使用 Cookie 登录</summary>
+              <input type="password" id="driveCookie" autocomplete="off" aria-label="115 Cookie" placeholder="粘贴本人的 115 Cookie" />
+              <button type="button" id="driveCookieLogin">验证并登录</button>
+            </details>
+            <button type="button" id="driveForget" hidden>清除已保存的登录</button>
+            <p class="muted">同一登录端可能影响该端已有登录。未勾选时仅本次运行有效。</p>
             <p class="muted">扫码确认页可能显示“iPhone 网页端”等名称；登录成功后会核对并显示实际登录端。</p>
             <img id="drive115Qr" width="220" height="220" alt="115 登录二维码" hidden />
           </div>
@@ -373,9 +391,16 @@
         </header>
 
         <div class="about-body settings-body">
-          <label class="toggle-row">
-            <span>按视频名保存字幕</span>
-            <input id="matchVideoName" type="checkbox" role="switch" checked />
+          <label class="settings-field">
+            <span>字幕命名（本地和 115）</span>
+            <select id="namingPresetSelect">
+              <option value="same-name">视频同名 · 影片.srt</option>
+              <option value="original">保留字幕原名</option>
+              <option value="media-server">语言标记 · 影片.zh.srt</option>
+              <option value="emby">Emby</option>
+              <option value="jellyfin">Jellyfin</option>
+              <option value="plex">Plex</option>
+            </select>
           </label>
           <label class="toggle-row">
             <span>自动简繁转换</span>

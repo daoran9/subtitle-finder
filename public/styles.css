@@ -1574,7 +1574,11 @@ tbody tr.is-active {
     -webkit-line-clamp: 3;
   }
 
-  .preview-hint {
+  a.file-button .preview-hint {
+    justify-self: start;
+  }
+
+  button .preview-hint {
     display: none;
   }
 
@@ -1716,3 +1720,15 @@ tbody tr.is-active {
     justify-content: center;
   }
 }
+
+.scan-range { font-size: 12px; margin: 6px 0; }
+.scan-range summary { cursor: pointer; }
+.scan-range input { width: 6em; }
+#syncOptions:not([hidden]), #drive115LoginPanel details[open] { padding: 6px 0; font-size: 13px; }
+#referenceLabel { overflow-wrap: anywhere; }
+#driveCookie { max-width: 100%; }
+
+.batch-filter { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.batch-filter button { grid-column: 1 / -1; }
+#driveRemember { width: auto; height: auto; }
+#syncOptions { overflow-wrap: anywhere; }

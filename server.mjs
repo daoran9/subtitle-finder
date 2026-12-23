@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "async_hooks";
 import { createHash } from "crypto";
 import { lookup as dnsLookup } from "dns";
 import { createReadStream, promises as fsPromises } from "fs";
@@ -13,7 +14,12 @@ import SevenZip from "7z-wasm";
 import unrar from "node-unrar-js";
 import packageInfo from "./package.json" with { type: "json" };
 import { createRuntimeStore } from "./lib/runtime-store.mjs";
+import { TEXT_SUBTITLE_EXTENSIONS as SUBTITLE_EXTENSIONS } from "./public/media-library.js";
+export { mobileStorage } from "./lib/drive115-vault.mjs";
+import { driveVault } from "./lib/drive115-vault.mjs";
+import { openDriveFile, fingerprintRanges, readDriveSubtitle } from "./lib/drive115-read.mjs";
 import { Drive115 } from "./lib/drive115.mjs";
+import { markupFormat, markupToSrt } from "./lib/subtitle-markup.mjs";
 import {
   buildConvertedSubtitleFileName,
   convertSubtitleChinese,
@@ -25,7 +31,7 @@ import {
   extractAvIdentity,
   sameAvIdentity,
 } from "./public/av-identity.js";
-import { scoreArchiveSubtitle, scoreSubtitleCandidate } from "./public/subtitle-rules.js";
+import { buildSubtitleBaseName, scoreArchiveSubtitle, scoreSubtitleCandidate } from "./public/subtitle-rules.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -69,7 +75,6 @@ const RELEASES_URL = "https://github.com/daoran9/subtitle-finder/releases";
 const LATEST_RELEASE_API = "https://api.github.com/repos/daoran9/subtitle-finder/releases/latest";
 const UNRAR_WASM_PATH = path.join(__dirname, "vendor", "unrar.wasm");
 const SEVEN_ZIP_WASM_PATH = path.join(__dirname, "vendor", "7zz.wasm");
-const SUBTITLE_EXTENSIONS = [".srt", ".ass", ".ssa", ".vtt", ".sub"];
 let runtimePort = DEFAULT_PORT;
 let runtimeStore = null;
 let runtimePreferences = { scanVideoExclusionRules: [], scanFolderExclusionRules: [], subtitleExclusionKeywords: "", customDictionary: "", matchVideoName: true, autoConvertChinese: false, preferredChinese: "zh-CN" };
@@ -159,7 +164,7 @@ export async function startServer(options = {}) {
   runtimeStore = createRuntimeStore(dataDir);
   await runtimeStore.initialize();
   runtimePreferences = await runtimeStore.readPreferences();
-  const drive115 = new Drive115(options.drive115Fetch);
+  const drive115 = new Drive115(options.drive115Fetch, options.secureStorage ? driveVault(dataDir, options.secureStorage) : null);
 
   // 1.3 创建 HTTP 服务
   const server = createServer(async (req, res) => {
@@ -185,7 +190,30 @@ export async function startServer(options = {}) {
   runtimePort = typeof address === "object" && address ? address.port : port;
   const url = `http://${host}:${runtimePort}`;
   logger.info(`服务启动完成: ${url}`);
-  return { server, host, port: runtimePort, url };
+  return { server, host, port: runtimePort, url, drive115 };
+}
+
+// 只取消本次搜索或校验发起的读取，不影响同一批次的其他任务及已开始的保存。
+const remoteReads = new AsyncLocalStorage();
+
+async function withRemoteReads(task, response) {
+  const parent = remoteReads.getStore();
+  const scope = { closed: false, stops: new Set() };
+  function stop() {
+    scope.closed = true;
+    for (const cancel of scope.stops) cancel();
+    scope.stops.clear();
+  }
+  if (parent?.closed || response?.destroyed) throw new Error("读取已取消");
+  parent?.stops.add(stop);
+  response?.once("close", stop);
+  try {
+    return await remoteReads.run(scope, task);
+  } finally {
+    response?.removeListener("close", stop);
+    parent?.stops.delete(stop);
+    stop();
+  }
 }
 
 async function routeRequest(req, res, drive115) {
@@ -232,21 +260,21 @@ async function routeRequest(req, res, drive115) {
 
   // 2.3 搜索字幕
   if (url.pathname === "/api/search") {
-    await handleSearch(req, url, res);
+    await withRemoteReads(() => handleSearch(req, url, res), res);
     logger.info("请求分发完成: search");
     return;
   }
 
   // 2.4 预览字幕
   if (url.pathname === "/api/preview") {
-    await handlePreview(url, res);
+    await withRemoteReads(() => handlePreview(url, res), res);
     logger.info("请求分发完成: preview");
     return;
   }
 
   // 2.5 校验字幕结构
   if (url.pathname === "/api/validate") {
-    await handleValidate(url, res);
+    await withRemoteReads(() => handleValidate(url, res), res);
     logger.info("请求分发完成: validate");
     return;
   }
@@ -336,7 +364,7 @@ async function handleDrive115(req, res, url, drive) {
   }
   const action = url.pathname.slice("/api/drive115/".length);
   try {
-    if (req.method === "GET" && action === "status") return sendJson(res, 200, drive.status());
+    if (req.method === "GET" && action === "status") return sendJson(res, 200, await drive.restore());
     if (req.method === "GET" && (action === "files" || action === "search")) {
       const parentId = url.searchParams.get("parentId") || "0";
       const offset = Number(url.searchParams.get("offset") || 0);
@@ -365,7 +393,19 @@ async function handleDrive115(req, res, url, drive) {
     if (req.method !== "POST") return sendJson(res, 405, { error: "请求方法不支持" });
     if (!/^application\/json\b/i.test(req.headers["content-type"] || "")) return sendJson(res, 415, { error: "需要 JSON 请求" });
     const body = await readJsonRequest(req, 16 * 1024);
-    if (action === "login") return sendJson(res, 200, await drive.begin(body.app));
+    if (action === "fingerprint") return sendJson(res, 200, await fingerprintRanges(await openDriveFile(drive, body.item, true)));
+    if (action === "subtitle") {
+      const bytes = await readDriveSubtitle(drive, body.item);
+      const decoded = decodeSubtitle(bytes, "", body.language || "zh-CN");
+      const markup = markupFormat(decoded.text);
+      const text = markup ? markupToSrt(decoded.text, body.language) : decoded.text;
+      const fileName = markup ? path.parse(body.item.name).name + ".srt" : body.item.name;
+      const validation = validateSubtitleText(text, { fileName });
+      if (!validation.valid) throw new Error(validation.message);
+      return sendJson(res, 200, { text, fileName, cueCount: validation.cueCount });
+    }
+    if (action === "login") return sendJson(res, 200, await drive.begin(body.app, body.remember === true));
+    if (action === "cookie") return sendJson(res, 200, await drive.loginCookie(body.cookie, body.remember === true));
     if (action === "poll") return sendJson(res, 200, await drive.poll(body.id));
     if (action === "logout") { drive.logout(); return sendJson(res, 200, { ok: true }); }
     if (action === "save") {
@@ -373,7 +413,12 @@ async function handleDrive115(req, res, url, drive) {
       if (!result) return sendJson(res, 404, { error: "字幕结果已过期，请重新搜索" });
       const { matchVideoName } = runtimePreferences;
       const { payload } = await getValidatedSubtitlePayload({ ...result }, String(body.language || "zh-CN"), normalizeConversionTarget(body.conversion), { forSave: true });
-      return sendJson(res, 200, await drive.save(body.video, payload, matchVideoName, body.accountId, body.version));
+      const customName = matchVideoName && ["media-server", "emby", "jellyfin", "plex"].includes(body.namingPreset);
+      const named = customName ? { ...payload, fileName: buildSubtitleBaseName(body.video.name, {
+        preset: body.namingPreset, language: normalizeConversionTarget(body.conversion) || body.language || "zh-CN",
+        source: result.source, languageProfile: result.languageProfile || {},
+      }) + path.extname(payload.fileName) } : payload;
+      return sendJson(res, 200, await drive.save(body.video, named, matchVideoName && !customName, body.accountId, body.version));
     }
     sendJson(res, 404, { error: "未找到接口" });
   } catch (error) {
@@ -420,18 +465,20 @@ async function handleSearch(req, url, res) {
     return;
   }
   if (source === "shooter" && !shooterHash) {
-    sendJson(res, 400, { error: "请先从视频文件夹选择一个本地视频" });
+    sendJson(res, 400, { error: "请先选择本地或 115 视频" });
     logger.info("搜索字幕完成: 射手网缺少视频指纹");
     return;
   }
   if (source === "thunder-fingerprint" && !thunderCid) {
-    sendJson(res, 400, { error: "请先从视频文件夹选择一个本地视频" });
+    sendJson(res, 400, { error: "请先选择本地或 115 视频" });
     logger.info("搜索字幕完成: 迅雷缺少视频指纹");
     return;
   }
 
   // 3.2 优先复用相同搜索条件的有效缓存
+  const batch = url.searchParams.get("batch") === "1";
   const searchCacheKey = buildSearchCacheKey({
+    batch,
     query,
     source,
     language,
@@ -464,6 +511,7 @@ async function handleSearch(req, url, res) {
     catalogIdentity,
   });
   const selectedSources = buildSelectedSearchSources({
+    batch,
     source,
     queryVariants: searchIntent.generalVariants,
     catalogVariants: searchIntent.catalogVariants,
@@ -479,9 +527,11 @@ async function handleSearch(req, url, res) {
   // 3.4 并发查询字幕源
   const perSourceLimit = requestedEpisode.season && requestedEpisode.episode ? 100 : limit;
   const tasks = selectedSources.map((sourceItem) =>
-    searchSourceWithTimeout(sourceItem.name, () => sourceItem.search(perSourceLimit), sourceItem.timeoutMs)
+    sourceItem.skipReason ? Promise.resolve({ results: [], durationMs: 0 })
+      : withRemoteReads(() => searchSourceWithTimeout(sourceItem.name, () => sourceItem.search(perSourceLimit), sourceItem.timeoutMs))
   );
   const settled = await settleAllSearchSourcesWithTimeout(tasks, getOverallSearchTimeoutMs(selectedSources, source));
+  if (remoteReads.getStore()?.closed) return;
   const filteredBuckets = settled.map((item, index) => {
     if (item.status !== "fulfilled") {
       return { results: [], sourceCount: 0, matchedCount: 0, catalogMismatchCount: 0, catalogUnknownCount: 0 };
@@ -560,6 +610,7 @@ function buildSearchCacheKey(options) {
   const value = JSON.stringify({
     query: String(options.query || "").normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim(),
     source: options.source,
+    batch: options.batch,
     language: options.language,
     limit: options.limit,
     shooterHash: options.shooterHash,
@@ -772,6 +823,7 @@ async function readJsonRequest(req, maxBytes) {
 }
 
 export function buildSelectedSearchSources({
+  batch = false,
   source,
   queryVariants,
   catalogVariants = [],
@@ -845,11 +897,13 @@ export function buildSelectedSearchSources({
     },
     {
       key: "subf2m",
+      skipReason: !subf2mLanguagePaths[language] && "仅支持英文和日文",
       name: "Subf2m",
       search: (sourceLimit) => searchWithQueryVariants(queryVariants, sourceLimit, (variant) => searchSubf2m(variant, language, sourceLimit)),
     },
     {
       key: "moviesubtitles",
+      skipReason: !movieSubtitlesLanguageCodes[language] && "仅支持英文",
       name: "MovieSubtitles",
       search: (sourceLimit) => searchWithQueryVariants(queryVariants, sourceLimit, (variant) => searchMovieSubtitles(variant, language, sourceLimit)),
     },
@@ -860,6 +914,7 @@ export function buildSelectedSearchSources({
     },
     {
       key: "addic7ed",
+      skipReason: language !== "en" && "仅支持英文",
       name: "Addic7ed",
       timeoutMs: ADDIC7ED_TIMEOUT_MS,
       search: (sourceLimit) =>
@@ -867,12 +922,14 @@ export function buildSelectedSearchSources({
     },
     {
       key: "avsubtitles",
+      skipReason: !catalogIdentity && "需要番号",
       name: "AVSubtitles",
       timeoutMs: 16000,
       search: (sourceLimit) => catalogIdentity ? searchAvSubtitles(catalogIdentity.canonicalCode, language, sourceLimit) : [],
     },
     {
       key: "aiyi",
+      skipReason: !language.startsWith("zh") ? "仅支持中文" : !catalogIdentity && "需要番号",
       name: "爱译网",
       timeoutMs: 12000,
       search: (sourceLimit) => catalogIdentity ? searchAiyi(catalogIdentity.canonicalCode, language, sourceLimit) : [],
@@ -882,7 +939,9 @@ export function buildSelectedSearchSources({
   // 4.2 按选择过滤字幕源
   const selected = source === "all"
     ? availableSources.filter((item) =>
-      !item.fileOnly || (item.key === "shooter" ? Boolean(shooterHash) : Boolean(thunderCid))
+      item.key !== "addic7ed" &&
+      !(batch && ["subhd", "tvsubtitles"].includes(item.key)) &&
+      (!item.fileOnly || (item.key === "shooter" ? Boolean(shooterHash) : Boolean(thunderCid)))
     )
     : availableSources.filter((item) =>
       item.key === source &&
@@ -956,8 +1015,8 @@ function buildUnavailableSourceStats({ source, shooterHash, thunderCid }) {
     return [];
   }
   const unavailable = [
-    !shooterHash && { source: "shooter", sourceLabel: "射手网指纹", message: "需本地视频" },
-    !thunderCid && { source: "thunder-fingerprint", sourceLabel: "迅雷指纹", message: "需本地视频" },
+    !shooterHash && { source: "shooter", sourceLabel: "射手网指纹", message: "需视频指纹" },
+    !thunderCid && { source: "thunder-fingerprint", sourceLabel: "迅雷指纹", message: "需视频指纹" },
   ].filter(Boolean).map((item) => ({
     ...item,
     status: "skipped",
@@ -1111,6 +1170,10 @@ function buildSourceStats(selectedSources, settled, filteredBuckets, queryVarian
 
   // 7.1 逐源生成状态项
   const stats = selectedSources.map((sourceItem, index) => {
+    if (sourceItem.skipReason) {
+      return { source: sourceItem.key, sourceLabel: sourceItem.name, status: "skipped", statusLabel: "未启用",
+        message: sourceItem.skipReason, count: 0, matchedCount: 0, durationMs: 0, duration: "-" };
+    }
     const item = settled[index];
     if (item?.status === "fulfilled") {
       const durationMs = Number(item.value?.durationMs || 0);
@@ -1138,7 +1201,9 @@ function buildSourceStats(selectedSources, settled, filteredBuckets, queryVarian
       };
     }
 
-    const message = String(item?.reason?.message || item?.reason || "搜索失败");
+    const raw = String(item?.reason?.message || item?.reason || "搜索失败");
+    const http = /^HTTP (\d{3})\b/.exec(raw)?.[1];
+    const message = http ? `HTTP ${http} · ${http === "429" ? "请求过于频繁" : http === "403" ? "访问受限" : http.startsWith("5") ? "来源暂不可用" : "请求失败"}` : raw;
     const status = message.includes("超时") ? "timeout" : "error";
     const durationMs = Number(item?.reason?.durationMs || OVERALL_SEARCH_TIMEOUT_MS);
     return {
@@ -1671,7 +1736,7 @@ async function handlePreview(url, res) {
   try {
     validated = await getValidatedSubtitlePayload(result, language, conversion);
   } catch (error) {
-    sendJson(res, 422, { excluded: error instanceof SubtitleExcludedError, tooSmall: error instanceof SubtitleTooSmallError, invalidContent: error.invalidContent === true, error: "字幕校验失败", detail: String(error?.message || error) });
+    sendJson(res, 422, { excluded: error instanceof SubtitleExcludedError, tooSmall: error instanceof SubtitleTooSmallError, manualVerification: error.stage === "subhd-verification" || undefined, invalidContent: error.invalidContent === true, error: "字幕校验失败", detail: String(error?.message || error) });
     logger.info("预览字幕完成: 校验失败", error.message);
     return;
   }
@@ -1735,7 +1800,7 @@ async function handleValidate(url, res) {
     });
     logger.info("校验字幕候选完成: valid");
   } catch (error) {
-    sendJson(res, 422, { valid: false, excluded: error instanceof SubtitleExcludedError, tooSmall: error instanceof SubtitleTooSmallError, invalidContent: error.invalidContent === true, error: "字幕校验失败", detail: String(error?.message || error) });
+    sendJson(res, 422, { valid: false, excluded: error instanceof SubtitleExcludedError, tooSmall: error instanceof SubtitleTooSmallError, manualVerification: error.stage === "subhd-verification" || undefined, invalidContent: error.invalidContent === true, error: "字幕校验失败", detail: String(error?.message || error) });
     logger.info("校验字幕候选完成: invalid", error.message);
   }
 }
@@ -1807,6 +1872,11 @@ async function getValidatedSubtitlePayload(result, language, conversion, { forSa
       throw error;
     });
     const decoded = decodeSubtitle(payload.buffer, payload.contentType, language);
+    if (markupFormat(decoded.text)) {
+      decoded.text = markupToSrt(decoded.text, language);
+      payload.fileName = path.parse(payload.fileName).name + ".srt";
+      payload.contentType = getSubtitleContentType(payload.fileName);
+    }
     const { dialogueText, ...validation } = validateSubtitleText(decoded.text, {
       fileName: payload.fileName,
       contentType: payload.contentType,
@@ -1959,6 +2029,14 @@ export async function searchThunder(query, limit, request = fetchWithTimeout, { 
   return results;
 }
 
+export function parseShooterResponse(bytes) {
+  const data = Buffer.from(bytes);
+  if (data.length === 1 && data[0] === 0xff) return [];
+  const groups = JSON.parse(data.toString("utf8").replace(/^\uFEFF/, ""));
+  if (!Array.isArray(groups)) throw new Error("射手字幕响应格式错误");
+  return groups;
+}
+
 async function searchShooterFingerprint(fileHash, videoFileName, language, limit) {
   /*
    * ================================================================================
@@ -1991,7 +2069,7 @@ async function searchShooterFingerprint(fileHash, videoFileName, language, limit
     },
     body,
   });
-  const json = await response.json();
+  const json = parseShooterResponse(await response.arrayBuffer());
 
   // 6.3.3 展开接口返回的字幕文件
   const results = [];
@@ -2359,7 +2437,7 @@ function parseSubHdResultCard(card, href, baseUrl, requestedLanguage) {
   const languageText = tags.filter((item) => /双语|简体|繁体|英语|英文|日语|日文|中英|英中/i.test(item)).join(" ");
   if (!subHdLanguageMatches(languageText, requestedLanguage)) return null;
 
-  const format = tags.find((item) => /^(?:SRT|ASS|SSA|VTT|SUB|ZIP|RAR|7Z)(?:\s*\/\s*(?:SRT|ASS|SSA|VTT|SUB))?$/i.test(item)) || "";
+  const format = tags.find((item) => /^(?:SRT|ASS|SSA|VTT|SUB|SMI|SAMI|TTML|DFXP|ZIP|RAR|7Z)(?:\s*\/\s*(?:SRT|ASS|SSA|VTT|SUB|SMI|SAMI|TTML|DFXP))?$/i.test(item)) || "";
   const metrics = [...String(card || "").matchAll(/<span\b[^>]*class=["'][^"']*align-text-top[^"']*["'][^>]*>([\s\S]*?)<\/span>/gi)]
     .map((match) => htmlDecode(stripTags(match[1])).replace(/\s+/g, " ").trim());
   const title = titles.join(" · ");
@@ -2661,7 +2739,6 @@ async function searchMovieSubtitles(query, language, limit) {
   searchUrl.searchParams.set("q", query);
   const response = await fetchWithTimeout(searchUrl.href, {
     headers: { ...browserHeaders, "accept-language": "en-US,en;q=0.9" },
-    allowErrorStatus: true,
   });
   const html = await response.text();
   const movies = parseMovieSubtitlesMovies(html).slice(0, 3);
@@ -2766,6 +2843,7 @@ async function searchTvSubtitles(query, language, limit) {
     method: "POST",
     headers: { ...browserHeaders, "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ qs: query }).toString(),
+    timeoutMs: SOURCE_SEARCH_TIMEOUT_MS,
   });
   const html = await response.text();
   const shows = parseTvSubtitlesShows(html).slice(0, 3);
@@ -2958,13 +3036,8 @@ async function fetchAddic7edShow(query) {
   const searchUrl = `${ADDIC7ED_BASE_URL}/search.php?search=${encodeURIComponent(stripEpisodeTokens(query).trim() || query)}&Submit=Search`;
   const response = await fetchWithTimeout(searchUrl, {
     headers: { ...browserHeaders, referer: ADDIC7ED_BASE_URL },
-    allowErrorStatus: true,
     timeoutMs: ADDIC7ED_TIMEOUT_MS,
   });
-  if (!response.ok) {
-    logger.info("查找 Addic7ed 剧集完成: 搜索失败", response.status);
-    return null;
-  }
   const html = await response.text();
 
   // 13.2 提取剧集 ID 和标题
@@ -3345,7 +3418,7 @@ function parseAiyiDetail(html, post, catalogIdentity) {
   logger.info("开始解析爱译网文章详情...");
 
   // 21.1 查找直链字幕文件
-  const downloadHref = matchFirst(String(html || ""), /href=["']([^"']+\.(?:srt|ass|ssa|vtt|sub|zip)(?:\?[^"']*)?)["'][^>]*>\s*(?:下载字幕|Download|[^<]*)/i);
+  const downloadHref = matchFirst(String(html || ""), /href=["']([^"']+\.(?:srt|ass|ssa|vtt|sub|smi|sami|ttml|dfxp|zip)(?:\?[^"']*)?)["'][^>]*>\s*(?:下载字幕|Download|[^<]*)/i);
   if (!downloadHref) {
     logger.info("解析爱译网文章详情完成: 未找到直链");
     return null;
@@ -3564,9 +3637,13 @@ async function fetchSubHdPayloadOnce(result, language) {
     method: "POST",
     headers: buildSubHdSessionHeaders(cookies, downloadPageUrl, baseUrl),
     body: JSON.stringify({ sid: subtitleId }),
+    allowErrorStatus: true,
   });
-  updateCookieJar(cookies, finalApiResponse);
-  const finalPayload = await finalApiResponse.json();
+  const finalPayload = await finalApiResponse.json().catch(() => null);
+  if (finalPayload?.wechatRequired === true || /公众号/.test(finalPayload?.msg || "")) {
+    throw new SubtitleReadError("SubHD 需要公众号验证，请在原站完成下载", { stage: "subhd-verification" });
+  }
+  if (!finalApiResponse.ok) throw new Error(`HTTP ${finalApiResponse.status}: SubHD 下载接口`);
   if (finalPayload?.success !== true || finalPayload?.pass !== true || !finalPayload?.url) {
     throw new Error(String(finalPayload?.msg || "SubHD 下载验证未通过"));
   }
@@ -4460,6 +4537,7 @@ function toPublicResult(result) {
     id: result.id,
     source: result.source,
     sourceLabel: result.sourceLabel,
+    subHdId: result.source === "subhd" ? result.subHdId : undefined,
     title: repairMojibakeText(result.title),
     fileName: sanitizeFileName(result.fileName),
     ext: result.ext,
@@ -4529,8 +4607,11 @@ async function fetchWithTimeout(url, options = {}) {
 
   // 11.1 拆分业务参数和 fetch 参数
   const { allowErrorStatus = false, timeoutMs = REQUEST_TIMEOUT_MS, ...fetchOptions } = options;
+  const scope = remoteReads.getStore();
+  if (scope?.closed) throw new Error("读取已取消");
   const hasAbortController = typeof AbortController === "function";
   const controller = hasAbortController ? new AbortController() : null;
+  if (controller && scope) scope.stops.add(() => controller.abort());
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     // 11.2 执行带超时请求
@@ -4590,30 +4671,16 @@ function normalizeRemoteErrorMessage(error, url, timeoutMs) {
 }
 
 function redactSensitiveUrl(value) {
-  /*
-   * ================================================================================
-   * 步骤12.1：隐藏远程地址中的凭据
-   * ================================================================================
-   * 目标：
-   * 1) 日志保留主机和接口路径用于排障
-   * 2) 不记录 ASSRT Token 等本机凭据
-   */
-  logger.info("开始隐藏远程地址中的凭据...");
-
-  // 12.1.1 替换常见敏感查询参数
-  try {
-    const url = new URL(value);
-    for (const key of ["token", "api_key", "apikey", "authorization"]) {
-      if (url.searchParams.has(key)) url.searchParams.set(key, "[redacted]");
+  // 远端链接可能含临时签名。日志和错误消息只保留主机、路径，不保留认证和查询串。
+  return String(value || "").replace(/https?:\/\/[^\s]+/gi, raw => {
+    try {
+      const url = new URL(raw);
+      return url.origin + url.pathname;
+    } catch {
+      return "[URL]";
     }
-    const result = url.href;
-    logger.info("隐藏远程地址中的凭据完成");
-    return result;
-  } catch {
-    const result = String(value || "").replace(/([?&](?:token|api_key|apikey)=)[^&]+/gi, "$1[redacted]");
-    logger.info("隐藏远程地址中的凭据完成: fallback");
-    return result;
-  }
+  }).replace(/(?:cookie|authorization)\s*:[^\r\n]*/gi, "[redacted]");
+
 }
 
 async function nodeFetchCompat(url, options = {}) {
@@ -4634,7 +4701,9 @@ async function nodeFetchCompat(url, options = {}) {
   const transport = requestUrl.protocol === "https:" ? https : http;
   const headers = normalizeRequestHeaders(options.headers || {});
   const body = normalizeRequestBody(options.body);
+  const scope = remoteReads.getStore();
   const requestLookup = await buildCompatRequestLookup(requestUrl.hostname);
+  if (scope?.closed) throw new Error("读取已取消");
   if (body && !Object.keys(headers).some((key) => key.toLowerCase() === "content-length")) {
     headers["content-length"] = Buffer.byteLength(body);
   }
@@ -4650,6 +4719,7 @@ async function nodeFetchCompat(url, options = {}) {
       },
       (res) => {
         const chunks = [];
+        res.on("error", reject);
         res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
         res.on("end", () => {
           const status = Number(res.statusCode || 0);
@@ -4673,6 +4743,12 @@ async function nodeFetchCompat(url, options = {}) {
       }
     );
 
+    // Android Node 12 没有全局 AbortController，直接关闭仍在读取的请求。
+    if (scope) {
+      const cancel = () => req.destroy(new Error("读取已取消"));
+      scope.stops.add(cancel);
+      req.once("close", () => scope.stops.delete(cancel));
+    }
     // 12.3 处理超时和写入请求体
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error(`请求超时: ${redactSensitiveUrl(requestUrl.href)}`));

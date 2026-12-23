@@ -34,7 +34,7 @@
   // 1.1 暴露保存、选目录和视频扫描接口
   win.subtitleFinder = {
     platform: "android",
-    async selectDownloadDir() {
+    async selectDownloadDir(videoPath = "") {
       logger.info("开始选择移动端保存目录...");
 
       // 1.2 调用 Android 原生目录授权
@@ -43,7 +43,7 @@
         logger.info("选择移动端保存目录完成: native missing");
         return { selected: false, error: "当前 Android 包缺少文件夹授权能力" };
       }
-      const result = await nativePlugin.selectDownloadDir();
+      const result = await nativePlugin.selectDownloadDir({ videoPath });
       logger.info("选择移动端保存目录完成", (result && result.label) || (result && result.directory) || "cancel");
       return result;
     },
@@ -85,6 +85,13 @@
       const result = await nativePlugin.inspectVideo({ videoPath: String(payload.videoPath || "") });
       logger.info("分析移动端视频完成", result && result.ok ? "ok" : "failed");
       return result;
+    },
+    async saveMissingList(text, downloadDir) {
+      if (!downloadDir) throw new Error("请先选择保存位置");
+      return getNativePlugin().saveSubtitle({
+        downloadDir, fileName: "缺字幕清单.txt", mimeType: "text/plain",
+        base64: await blobToBase64(new Blob([text], { type: "text/plain" })),
+      });
     },
     async saveSubtitle(payload = {}) {
       logger.info("开始保存移动端字幕...");
@@ -133,6 +140,8 @@
       const result = await nativePlugin.saveSubtitle({
         downloadDir,
         targetDirectory,
+        relativePath: payload.relativePath || "",
+        version: preferredBaseName ? payload.version || 1 : 0,
         fileName,
         base64,
         mimeType: resolveMobileSubtitleMimeType(fileName),
@@ -387,6 +396,7 @@
 
     // 8.1 保存 API 根地址和明确的就绪状态
     win.subtitleFinderApiBase = String(url || "http://127.0.0.1:8765/").replace(/\/+$/, "");
+    if (!mobileServiceReady) getNativePlugin()?.unlockDriveVault?.().catch(() => {});
     mobileServiceReady = true;
 
     // 8.2 更新启动状态

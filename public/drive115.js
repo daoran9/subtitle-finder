@@ -6,7 +6,7 @@ const SORT_ORDERS = {
   updated: { asc: "updated-asc", desc: "updated-desc" },
 };
 
-export function initDrive115({ apiUrl, onSelect, onFolder, getSubtitle, shouldMatchVideoName, feedback }) {
+export function initDrive115({ apiUrl, getLanguage, onSelect, onSubtitle, onSaved, onTargetChange, onFolder, getSubtitle, shouldMatchVideoName, namingPreset, targetBaseName, feedback }) {
   const modal = document.querySelector("#drive115Modal");
   const dialog = modal.querySelector("[role=dialog]");
   const message = document.querySelector("#drive115Message");
@@ -14,6 +14,9 @@ export function initDrive115({ apiUrl, onSelect, onFolder, getSubtitle, shouldMa
   const qr = document.querySelector("#drive115Qr");
   const list = document.querySelector("#drive115Files");
   const accountLabel = document.querySelector("#drive115Account");
+  const remember = document.querySelector("#driveRemember");
+  const cookie = document.querySelector("#driveCookie");
+  const forget = document.querySelector("#driveForget");
   const loginPanel = document.querySelector("#drive115LoginPanel");
   const browser = document.querySelector("#drive115Browser");
   const target = document.querySelector("#drive115Target");
@@ -64,10 +67,10 @@ export function initDrive115({ apiUrl, onSelect, onFolder, getSubtitle, shouldMa
     const subtitle = getSubtitle();
     target.hidden = !video;
     if (video) {
-      const ext = subtitle?.fileName?.match(/\.(srt|ass|ssa|vtt|sub)$/i)?.[0]?.toLowerCase();
+      const ext = subtitle?.fileName?.match(/\.(srt|ass|ssa|vtt|sub|smi|sami|ttml|dfxp)$/i)?.[0]?.toLowerCase();
       targetDirectory.textContent = ["115", targetPath, formatMediaDuration(video.durationMs)].filter(Boolean).join(" · ");
       targetName.textContent = shouldMatchVideoName()
-        ? video.name.replace(/\.[^.]+$/, "") + (ext || "（字幕扩展名）")
+        ? (targetBaseName() || video.name.replace(/\.[^.]+$/, "")) + (ext || "（字幕扩展名）")
         : subtitle?.fileName || "选择字幕后显示文件名";
       destination.title = `${targetDirectory.textContent} / ${targetName.textContent}`;
     }
@@ -76,18 +79,30 @@ export function initDrive115({ apiUrl, onSelect, onFolder, getSubtitle, shouldMa
     saveButton.textContent = saving ? "上传中…" : "存到 115";
   }
 
-  function clearTarget() { video = null; render(); }
-  function selectTarget(item, directory) { video = item; targetPath = directory; render(); }
+  function clearTarget() {
+    video = null;
+    document.querySelector("#saveSyncedCopy").hidden = true;
+    render();
+    onTargetChange();
+  }
+  function selectTarget(item, directory) {
+    video = item;
+    targetPath = directory;
+    document.querySelector("#saveSyncedCopy").hidden = true;
+    render();
+    onTargetChange();
+  }
   function saveSubtitle(item, subtitle) {
     return api("save", {
       video: { id: item.id, parentId: item.parentId, name: item.name },
       accountId: item.accountId,
       resultId: subtitle.id, language: subtitle.language, conversion: subtitle.conversion,
-      version: subtitle.version,
+      version: subtitle.version, namingPreset: namingPreset(),
     });
   }
   function cancelPolling() { generation += 1; clearTimeout(timer); qr.hidden = true; qr.removeAttribute("src"); }
   function close() {
+    cookie.value = "";
     cancelPolling();
     pageRun += 1;
     loading = false;
@@ -122,6 +137,19 @@ export function initDrive115({ apiUrl, onSelect, onFolder, getSubtitle, shouldMa
     if (entry.directory) {
       const folder = { id: entry.id, name: entry.name };
       return browse(entry.parentId === path[path.length - 1].id ? [...path, folder] : [...rootPath, folder]);
+    }
+    if (!entry.video && /\.(srt|ass|ssa|vtt|sub|smi|sami|ttml|dfxp)$/i.test(entry.name)) {
+      const run = pageRun;
+      button.disabled = true;
+      message.textContent = "正在读取并校验字幕…";
+      try {
+        const data = await api("subtitle", { language: getLanguage(), item: { ...entry, accountId: account.id } });
+        if (run !== pageRun) return;
+        close();
+        onSubtitle(data);
+      } catch (error) { if (run === pageRun) message.textContent = error.message; }
+      finally { button.disabled = false; }
+      return;
     }
     if (!entry.video) return browse(parent);
 
@@ -179,7 +207,7 @@ export function initDrive115({ apiUrl, onSelect, onFolder, getSubtitle, shouldMa
         crumbs.append(button);
       });
       for (const entry of data.entries) {
-        const clickable = entry.directory || entry.video || Boolean(keyword);
+        const clickable = entry.directory || entry.video || /\.(srt|ass|ssa|vtt|sub|smi|sami|ttml|dfxp)$/i.test(entry.name) || Boolean(keyword);
         const row = document.createElement(clickable ? "button" : "span");
         row.textContent = [entry.directory ? "文件夹" : entry.video ? "视频" : "文件", entry.name, formatMediaDuration(entry.durationMs)].filter(Boolean).join(" · ");
         row.className = clickable ? "drive115-file" : "drive115-file-label";
@@ -226,6 +254,9 @@ export function initDrive115({ apiUrl, onSelect, onFolder, getSubtitle, shouldMa
     try {
       const data = await api("status");
       if (run !== generation) return;
+      remember.disabled = !data.canRemember;
+      forget.hidden = !data.restoreError;
+      if (account?.id !== data.account?.id) { resetBrowser(); clearTarget(); }
       account = data.account;
       if (!appSelect.options.length) {
         for (const app of data.apps) appSelect.add(new Option(app.label, app.id));
@@ -233,16 +264,34 @@ export function initDrive115({ apiUrl, onSelect, onFolder, getSubtitle, shouldMa
       }
       renderAccount();
       if (account) await refresh();
-      else message.textContent = "选择登录端，用 115 官方客户端扫描二维码并确认。";
+      else message.textContent = data.restoreError || "选择登录端，用 115 官方客户端扫描二维码并确认。";
     } catch (error) { if (run === generation) message.textContent = error.message; }
   }
+
+  forget.onclick = async () => {
+    try { await api("logout", {}); forget.hidden = true; message.textContent = "已清除本机登录"; }
+    catch (error) { message.textContent = error.message; }
+  };
+  document.querySelector("#driveCookieLogin").onclick = async () => {
+    cancelPolling();
+    const run = generation;
+    const value = cookie.value.trim();
+    cookie.value = "";
+    message.textContent = "正在核对账号…";
+    try {
+      const result = await api("cookie", { cookie: value, remember: remember.checked });
+      if (run !== generation) return;
+      account = result.account;
+      resetBrowser(); clearTarget(); renderAccount(); await loadFiles();
+    } catch (error) { if (run === generation) message.textContent = error.message; }
+  };
 
   async function beginLogin() {
     cancelPolling();
     const run = generation;
     message.textContent = "正在生成二维码…";
     try {
-      const token = await api("login", { app: appSelect.value });
+      const token = await api("login", { app: appSelect.value, remember: remember.checked });
       if (run !== generation) return;
       qr.src = apiUrl(`/api/drive115/qr-image?id=${encodeURIComponent(token.id)}`);
       qr.hidden = false;
@@ -339,11 +388,14 @@ export function initDrive115({ apiUrl, onSelect, onFolder, getSubtitle, shouldMa
   saveButton.onclick = async () => {
     const subtitle = getSubtitle();
     if (!video || !subtitle || saving) return;
+    const target = video;
     saving = true; render(); feedback("正在上传字幕到 115…", "busy");
     try {
-      const result = await saveSubtitle(video, subtitle);
+      const result = await saveSubtitle(target, subtitle);
+      onSaved(target, result);
+      if (target !== video) return;
       feedback(`已保存到 115 · ${result.fileName}`, "ok");
-    } catch (error) { feedback(error.message, "error"); }
+    } catch (error) { if (target === video) feedback(error.message, "error"); }
     finally { saving = false; render(); }
   };
   modal.addEventListener("click", (event) => { if (event.target === modal) close(); });
@@ -358,5 +410,6 @@ export function initDrive115({ apiUrl, onSelect, onFolder, getSubtitle, shouldMa
   });
   render();
   return { get video() { return video; }, render, clearTarget, selectTarget, saveSubtitle,
+    fingerprint: ({ id, name, parentId, sha1, accountId }) => api("fingerprint", { item: { id, name, parentId, sha1, accountId } }),
     isSignedIn: (accountId) => Boolean(account && account.id === accountId) };
 }

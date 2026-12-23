@@ -278,7 +278,7 @@ export function buildSubtitleBaseName(videoFileName, options = {}) {
 
   // 4.1 读取命名参数
   const stem = stripExtension(getFileName(videoFileName)) || "video";
-  const preset = String(options.preset || "media-server");
+  const preset = String(options.preset || "same-name");
   const language = String(options.language || "zh-CN");
   const source = sanitizeSourceName(options.source || "subtitle");
   const languageProfile = options.languageProfile || {};
