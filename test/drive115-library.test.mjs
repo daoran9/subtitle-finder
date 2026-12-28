@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Drive115 } from "../lib/drive115.mjs";
 import { DriveLibrary } from "../lib/drive115-library.mjs";
-import { startServer } from "../server.mjs";
 
 const session = { id: "10" };
 const folder = { cid: "21", pid: "20", n: "nested" };
@@ -73,11 +72,19 @@ test("115 字幕库按页恢复、冷却共享、多目录重叠去重、跨账�
 test("115 独立检索、批量精确匹配、预览校时、转换下载、模拟同目录保存与缓存隔离", async t => {
   const dataDir = await mkdtemp(join(tmpdir(), "sf-drive-library-"));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
+  // 服务模块加载时会保存 fetch，先隔离外站请求，保留原始 fetch 访问本机 API。
+  const request = globalThis.fetch;
+  let thunderRequests = 0;
+  t.mock.method(globalThis, "fetch", async address => {
+    if (new URL(address).hostname !== "api-shoulei-ssl.xunlei.com") return new Response("{}", { status: 404 });
+    thunderRequests++;
+    return Response.json({ code: 0, result: "ok", data: [{ name: "SSIS-656.online.srt", url: "https://fixture.invalid/sub.srt", ext: "srt", languages: ["中文"] }] });
+  });
+  const { startServer } = await import("../server.mjs");
   const { server, url, drive115, library } = await startServer({ port: 0, dataDir,
     drive115Fetch: async address => page(new URL(address).searchParams.get("cid"), 0, 500) });
   t.after(() => new Promise(resolve => server.close(resolve)));
   drive115.session = session;
-  const request = globalThis.fetch;
   const get = route => request(url + "/api/" + route);
   const post = (route, data) => request(url + "/api/drive115/" + route, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ accountId: session.id, ...data }) });
@@ -95,7 +102,7 @@ test("115 独立检索、批量精确匹配、预览校时、转换下载、模�
   assert.equal(reads, 0);
   const { id, source } = search.results.find(row => row.ext === "srt");
   assert.equal(source, "drive115");
-  await fetch(url + "/api/settings", { method: "PUT", body: JSON.stringify({ settings: { minSubtitleSizeKb: 0 } }) });
+  assert.ok((await request(url + "/api/settings", { method: "PUT", body: JSON.stringify({ settings: { minSubtitleSizeKb: 0 } }) })).ok);
   const args = "?id=" + id + "&convert=zh-CN&offset=500";
   const preview = await (await get("preview" + args)).json();
   assert.match(preview.text, /00:00:01,500/);
@@ -116,12 +123,10 @@ test("115 独立检索、批量精确匹配、预览校时、转换下载、模�
   await mkdir(directory);
   await writeFile(join(directory, "SSIS-656.zh.srt"), body);
   await library.refresh({ add: [directory] });
-  t.mock.method(globalThis, "fetch", async address => new URL(address).hostname === "api-shoulei-ssl.xunlei.com"
-    ? Response.json({ code: 0, result: "ok", data: [{ name: "SSIS-656.online.srt", url: "https://fixture.invalid/sub.srt", ext: "srt", languages: ["中文"] }] })
-    : new Response("{}", { status: 404 }));
   const mixed = async () => (await get("search?source=all&q=SSIS-656")).json();
   const results = (await mixed()).results;
-  for (const name of ["local", "drive115", "thunder"]) assert.ok(results.some(row => row.source === name));
+  assert.ok(thunderRequests > 0);
+  for (const name of ["local", "drive115", "thunder"]) assert.ok(results.some(row => row.source === name), name);
   assert.equal(new Set(results.map(row => row.id)).size, results.length);
   drive115.session = { id: "11" };
   const cached = await mixed();
