@@ -77,6 +77,7 @@ test("批量任务中断后恢复为等待继续", async () => {
         duplicateCount: 1,
         retryCount: 2,
       }],
+      batchOutput: { mode: "fixed", directory: "content://fixture/tree/output", label: "字幕", extra: true },
       batchStatus: "running",
       namingPreset: "jellyfin",
       batchConcurrency: 3,
@@ -89,6 +90,7 @@ test("批量任务中断后恢复为等待继续", async () => {
     // 2.2 读取并核对恢复状态
     const restored = await store.readBatchState();
     assert.equal(restored.batchStatus, "paused");
+    assert.deepEqual(restored.batchOutput, { mode: "fixed", directory: "content://fixture/tree/output", label: "字幕" });
     assert.equal(restored.batchTasks[0].status, "pending");
     assert.equal(restored.batchTasks[0].retryCount, 2);
     assert.equal(restored.batchTasks[0].duplicateCount, 1);
@@ -98,6 +100,11 @@ test("批量任务中断后恢复为等待继续", async () => {
     assert.equal(restored.batchSaveCount, 3);
     assert.equal(restored.batchMode, "single");
     assert.equal(restored.skipPolicy, "chinese");
+    const destination = { id: "8", parentId: "0", name: "字幕", label: "根目录 / 字幕", accountId: "123" };
+    await store.writeBatchState({ ...restored, batchOutput: { mode: "cloud", destination } });
+    assert.deepEqual((await store.readBatchState()).batchOutput, { mode: "cloud", destination });
+    await store.writeBatchState({ ...restored, batchOutput: undefined });
+    assert.deepEqual((await store.readBatchState()).batchOutput, { mode: "video" });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

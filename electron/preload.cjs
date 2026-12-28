@@ -39,12 +39,17 @@ window.addEventListener("drop", async (event) => {
 // 1.2 暴露保存字幕方法
 contextBridge.exposeInMainWorld("subtitleFinder", {
   platform: "windows",
+  sourceSession: () => ipcRenderer.invoke("subtitle:source-session"),
+  loginAv: () => ipcRenderer.invoke("subtitle:login-av"),
+  monitor: (action, value) => ipcRenderer.invoke("monitor:request", action, value),
+  onMonitorChange: notify => ipcRenderer.on("monitor:changed", () => notify()),
+  library: (action, id) => ipcRenderer.invoke("subtitle:library", action, id),
   selectDownloadDir: () => ipcRenderer.invoke("subtitle:select-download-dir"),
   selectVideoDir: (payload) => ipcRenderer.invoke("subtitle:select-video-dir", payload),
   selectVideoFile: () => ipcRenderer.invoke("subtitle:select-video-file"),
   inspectVideo: (payload) => ipcRenderer.invoke("subtitle:inspect-video", payload),
   saveSubtitle: (payload) => ipcRenderer.invoke("subtitle:save", payload),
-  saveSyncedCopy: id => ipcRenderer.invoke("subtitle:save-synced-copy", id),
+  saveSyncedCopy: (id, destination) => ipcRenderer.invoke("subtitle:save-synced-copy", id, destination),
   syncSubtitle: (payload) => ipcRenderer.invoke("subtitle:start-sync", payload),
   cancelSubtitleSync: (payload) => ipcRenderer.invoke("subtitle:cancel-sync", payload),
   getContextMenuState: () => ipcRenderer.invoke("subtitle:get-context-menu-state"),

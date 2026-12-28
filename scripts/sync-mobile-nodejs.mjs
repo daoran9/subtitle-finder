@@ -99,6 +99,8 @@ for (const fileName of [
   "scan-rules.js",
   "subtitle-rules.js",
   "app.js",
+  "folder-monitor.js",
+  "av-verification.js",
   "drive115.js",
   "mobile.js",
   "capacitor.js",

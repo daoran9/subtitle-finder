@@ -227,6 +227,15 @@ test("SubHD 搜索结果可进入统一预览下载链路", () => {
 });
 
 // 2.5.2 单源 SubHD 允许完整完成多别名检索，不会被全量搜索的短时限截断
+test("TVSubtitles 单源重连后仍有时间读取季页，综合搜索不延长", () => {
+  const options = { queryVariants: ["Friends S01E01"], language: "en" };
+  const single = buildSelectedSearchSources({ ...options, source: "tvsubtitles" });
+  const all = buildSelectedSearchSources({ ...options, source: "all" });
+  assert.ok(single[0].timeoutMs > 35000);
+  assert.ok(getOverallSearchTimeoutMs(single, "tvsubtitles") < 48000);
+  assert.equal(getOverallSearchTimeoutMs(all, "all"), 12000);
+});
+
 test("单源 SubHD 使用独立等待时间", () => {
   const selected = buildSelectedSearchSources({
     source: "subhd",

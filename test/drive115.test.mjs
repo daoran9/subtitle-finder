@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -13,7 +13,7 @@ const videoRow = { fid: "42", cid: "7", n: video.name, s: 900, sha: "VIDEO" };
 const APP_CODES = { web: "A1", ios: "D1", "115ios": "D3", android: "F1", "115ipad": "H3", tv: "I1", apple_tv: "I2", qios: "N1", os_windows: "P1", os_linux: "P3", wechatmini: "R1", alipaymini: "R2", harmony: "S1" };
 const QR_PLATFORMS = { web: /Windows NT/, ios: /\(iPhone;/, "115ios": /\(iPhone;/, android: /Android/, "115ipad": /\(iPad;/, tv: /Android/, apple_tv: /Apple TV.*tvOS/, qios: /\(iPhone;/, os_windows: /Windows NT/, os_linux: /X11; Linux/, wechatmini: /iPhone.*MicroMessenger/, alipaymini: /iPhone.*AlipayClient/, harmony: /HarmonyOS/ };
 
-function fixture({ failUpload = false, existing = false, changedVideo = false, movedVideo = false, host = "https://bucket.oss-cn-shenzhen.aliyuncs.com/", wrongReadback = false, returnedApp = null, savedName = "测试 JAC-090.1080p.srt", directories, hasReceipt = true } = {}) {
+function fixture({ failUpload = false, existing = false, changedVideo = false, movedVideo = false, host = "https://bucket.oss-cn-shenzhen.aliyuncs.com/", wrongReadback = false, returnedApp = null, savedName = "测试 JAC-090.1080p.srt", directories, includePath = false, hasReceipt = true } = {}) {
   const calls = [];
   let uploaded = false;
   const uploadedRow = { fid: "43", cid: "7", n: savedName, s: payload.buffer.length, sha: createHash("sha1").update(payload.buffer).digest("hex") };
@@ -46,7 +46,8 @@ function fixture({ failUpload = false, existing = false, changedVideo = false, m
       const offset = Number(url.searchParams.get("offset"));
       const suffix = url.searchParams.get("suffix") || "";
       const rows = suffix ? files(cid).filter((row) => row.fid && row.n.toLowerCase().endsWith(`.${suffix}`)) : files(cid);
-      value = { state: true, cid, suffix, offset, count: rows.length, data: directories ? rows.slice(offset, offset + 2) : rows };
+      value = { state: true, cid, suffix, offset,
+        path: !includePath ? undefined : [{ cid: "0", name: "根目录" }, ...(cid === "0" ? [] : [{ cid, name: "测试目录" }])], count: rows.length, data: directories ? rows.slice(offset, offset + 2) : rows };
     } else if (url.hostname === "uplb.115.com") value = { host, object: "object", policy: "policy", accessid: "access", callback: "callback", signature: "signature" };
     else if (url.hostname.endsWith(".aliyuncs.com")) {
       if (failUpload) throw new Error("network failure with secret URL");
@@ -54,7 +55,7 @@ function fixture({ failUpload = false, existing = false, changedVideo = false, m
     } else throw new Error(`Unexpected fixture request ${url.hostname}${url.pathname}`);
     return { ok: true, status: 200, json: async () => value };
   };
-  const drive = new Drive115(fetcher);
+  const drive = new Drive115(fetcher, null, { intervalMs: 0 });
   async function login(app = "ios") { const token = await drive.begin(app); await drive.qrImage(token.id); await drive.poll(token.id); return token; }
   return { drive, calls, login, fetcher };
 }
@@ -168,8 +169,8 @@ test("上传到视频原目录，OSS 不接收 Cookie，读回名称、字节数
   assert.ok(!calls.some((call) => /rename|delete|copy/.test(call.url.pathname)));
 });
 
-test("同名字幕、视频移动或更名和不可信上传地址都在上传前停止", async () => {
-  for (const [options, error] of [[{ existing: true }, /已有/], [{ changedVideo: true }, /移动或更名/],
+test("视频移动或更名和不可信上传地址都在上传前停止", async () => {
+  for (const [options, error] of [[{ changedVideo: true }, /移动或更名/],
     [{ movedVideo: true }, /移动或更名/], [{ host: "https://evil.example/" }, /地址不受支持/]]) {
     const { drive, calls, login } = fixture(options); await login();
     await assert.rejects(drive.save(video, payload), error);
@@ -185,28 +186,117 @@ test("关闭按视频名保存后使用字幕名，并按所选名称检查冲�
   assert.equal(result.parentId, video.parentId);
   const init = calls.find((call) => call.url.hostname === "uplb.115.com");
   assert.equal(new URLSearchParams(init.options.body).get("filename"), payload.fileName);
-  await assert.rejects(drive.save(video, payload, false), /已有/);
+  assert.equal((await drive.save(video, payload, false)).duplicate, true);
   assert.equal(calls.filter((call) => call.url.hostname === "uplb.115.com").length, 1);
 });
 
-test("批量保存 115 的第二份字幕使用独立名称并拒绝覆盖", async () => {
-  const savedName = "测试 JAC-090.1080p.v2.srt";
-  const { drive, calls, login } = fixture({ savedName });
+function memoryFolder(existing = [], target = "7") {
+  const rows = target === "7" ? [videoRow, ...existing] : [...existing];
+  const { drive, calls, login, fetcher } = fixture({ includePath: target !== "7", directories: { "7": [videoRow], [target]: rows } });
+  const uploads = [];
+  drive.fetcher = async (address, options) => {
+    if (new URL(address).hostname.endsWith(".aliyuncs.com")) {
+      const body = options.body;
+      const header = body.indexOf('filename="');
+      const name = body.subarray(header).toString().match(/filename="([^"]+)"/)[1];
+      const data = body.subarray(body.indexOf("\r\n\r\n", header) + 4, body.lastIndexOf("\r\n--"));
+      uploads.push({ name, data });
+      rows.push({ fid: String(100 + uploads.length), cid: target, n: name, s: data.length,
+        sha: createHash("sha1").update(data).digest("hex") });
+    }
+    return fetcher(address, options);
+  };
+  return { drive, login, rows, uploads, calls };
+}
+
+test("115 连续单存和并发多选按实际内容去重，重新扫描识别所有版本", async () => {
+  const { drive, login, uploads } = memoryFolder();
   await login();
-  const result = await drive.save(video, payload, true, drive.status().account.id, 2);
-  assert.equal(result.fileName, savedName);
-  assert.equal(result.parentId, video.parentId);
-  const init = calls.find((call) => call.url.hostname === "uplb.115.com");
-  assert.equal(new URLSearchParams(init.options.body).get("filename"), savedName);
-  await assert.rejects(drive.save(video, payload, true, drive.status().account.id, 2), /已有/);
-  assert.equal(calls.filter((call) => call.url.hostname === "uplb.115.com").length, 1);
+  const base = cloudSubtitleName(video.name, payload.fileName);
+  const save = text => drive.save(video, { ...payload, buffer: Buffer.from(text) });
+  const first = await save("A");
+  const [second, duplicate, third] = await Promise.all([save("B"), save("A"), save("C")]);
+  assert.deepEqual([first.fileName, second.fileName, duplicate.fileName, third.fileName],
+    [base, base.replace(".srt", ".v2.srt"), base, base.replace(".srt", ".v3.srt")]);
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.id, first.id);
+  assert.deepEqual(uploads.map(item => item.data.toString()), ["A", "B", "C"]);
+  const scan = await drive.scanFolder("7", []);
+  assert.deepEqual(scan.files[0].existingSubtitles, uploads.map(item => item.name));
+});
+
+test("115 即使版本有空位，也先跨页核对同名系列，忽略无关同内容文件", async () => {
+  const base = cloudSubtitleName(video.name, payload.fileName);
+  const sha = createHash("sha1").update(payload.buffer).digest("hex");
+  const names = [base.toUpperCase(), "other.srt", base.replace(".srt", ".chs.srt"), base.replace(".srt", ".V3.SRT")];
+  const existing = names.map((n, i) => ({ fid: String(50 + i), cid: "7", n, s: payload.buffer.length, sha: i ? sha : "F".repeat(40) }));
+  const { drive, login, uploads } = memoryFolder(existing);
+  await login();
+  const same = await drive.save(video, payload);
+  assert.equal(same.fileName, names[3]);
+  assert.equal(same.duplicate, true);
+  const added = await drive.save(video, { ...payload, buffer: Buffer.from("new") });
+  assert.equal(added.fileName, base.replace(".srt", ".v2.srt"));
+  assert.equal(uploads.length, 1);
+});
+
+test("115 按字幕名、语言预设和校时副本分别编号，不影响同目录其他影片", async () => {
+  const { drive, login, uploads } = memoryFolder();
+  await login();
+  for (const stem of ["download.zh-TW", "影片.zh", "影片.synced", "影片2"]) {
+    const item = { fileName: stem + ".srt", buffer: payload.buffer };
+    assert.equal((await drive.save(video, item, false)).fileName, item.fileName);
+    const other = { ...item, buffer: Buffer.from("next") };
+    assert.equal((await drive.save(video, other, false)).fileName, stem + ".v2.srt");
+    assert.equal((await drive.save(video, other, false)).duplicate, true);
+  }
+  assert.equal(uploads.length, 8);
+});
+
+test("115 列表缺少摘要时核对详情，文件身份变化不得上传", async () => {
+  const { drive, login, fetcher, calls } = fixture({ existing: true });
+  await login();
+  drive.fetcher = async (address, options) => {
+    const result = await fetcher(address, options);
+    if (new URL(address).pathname !== "/files") return result;
+    const page = await result.json();
+    page.data[0] = { ...page.data[0], sha: undefined };
+    return Response.json(page);
+  };
+  assert.equal((await drive.save(video, payload)).duplicate, true);
+  assert.deepEqual(calls.filter(c => c.url.pathname === "/files/get_info").map(c => c.url.searchParams.get("file_id")), ["42", "43"]);
+  await assert.rejects(drive.save({ ...video, sha1: "CHANGED" }, payload), /移动或更名/);
+  assert.ok(!calls.some(c => c.url.hostname === "uplb.115.com"));
+});
+
+test("115 相同大小但无法核对正文时保留原文件，不创建额外版本", async () => {
+  const { drive, login, calls } = memoryFolder([{
+    fid: "43", cid: "7", n: cloudSubtitleName(video.name, payload.fileName), s: payload.buffer.length,
+  }]);
+  await login();
+  await assert.rejects(drive.save(video, payload), /文件已变化/);
+  assert.ok(!calls.some(c => c.url.hostname === "uplb.115.com"));
+});
+
+test("115 分开保存时以最新目录定名，跳过其他客户端新增的版本", async () => {
+  const { drive, login, uploads, rows } = memoryFolder();
+  await login();
+  const first = await drive.save(video, payload);
+  const outside = { fid: "55", cid: "7", n: first.fileName.replace(".srt", ".v2.srt"), s: 123 };
+  rows.push(outside);
+  const another = { ...payload, buffer: Buffer.from("another") };
+  const added = await drive.save(video, another);
+  assert.equal(added.fileName, first.fileName.replace(".srt", ".v3.srt"));
+  assert.equal(uploads.length, 2);
+  assert.equal(rows.find(row => row.fid === "55").s, 123);
 });
 
 test("上传超时或读回内容不符时报告结果不明，不自动或重复上传", async () => {
   for (const options of [{ failUpload: true }, { wrongReadback: true }]) {
     const { drive, calls, login } = fixture(options); await login();
-    await assert.rejects(drive.save(video, payload), /结果不明/);
+    await assert.rejects(drive.save(video, payload), error => error.writeUnknown && /结果不明/.test(error.message));
     await assert.rejects(drive.save(video, payload), /上次上传结果不明/);
+    await assert.rejects(drive.save(video, payload, false), /上次上传结果不明/);
     assert.equal(calls.filter((call) => call.url.hostname.endsWith(".aliyuncs.com")).length, 1);
   }
 });
@@ -277,7 +367,7 @@ test("115 对返回了子目录文件的后缀列表回退到原目录核对", a
     const page = await response.json();
     return Response.json({ ...page, data: [{ fid: "51", cid: "8", n: "子目录字幕.srt" }] });
   };
-  await assert.rejects(drive.save(video, payload), /已有/);
+  assert.equal((await drive.save(video, payload)).duplicate, true);
   assert.deepEqual(calls.filter(({ url }) => url.pathname === "/files").map(({ url }) => url.searchParams.get("suffix")), ["srt", null]);
   assert.ok(!calls.some(({ url }) => url.hostname === "uplb.115.com"));
 });
@@ -298,7 +388,7 @@ test("115 字幕列表持续变化时提示本次未上传，稳定后仍检查�
   await assert.rejects(drive.save(video, payload), /暂时无法核对同名字幕，本次未上传/);
   assert.deepEqual(offsets, [0, 1, 0, 1]);
   changing = false;
-  await assert.rejects(drive.save(video, payload), /已有/);
+  assert.equal((await drive.save(video, payload)).duplicate, true);
   assert.ok(!calls.some(({ url }) => url.hostname === "uplb.115.com"));
 });
 
@@ -317,7 +407,7 @@ test("115 保存用大页一次核对百余项的目录，浏览仍用普通页�
     return Response.json({ ...page, count: all.length, data: all.slice(page.offset, page.offset + limit) });
   };
   assert.equal((await drive.browse("7")).entries.length, 100);
-  await assert.rejects(drive.save(video, payload), /已有/);
+  assert.equal((await drive.save(video, payload)).duplicate, true);
   assert.deepEqual(limits, [100, 1000]);
 });
 
@@ -333,8 +423,9 @@ test("两个同时保存请求只上传一次", async () => {
   };
   const first = drive.save(video, payload);
   await ready;
-  await assert.rejects(drive.save(video, payload), /正在上传/);
+  const second = drive.save(video, payload);
   release();
+  assert.equal((await second).duplicate, true);
   assert.equal((await first).saved, true);
   assert.equal(calls.filter((call) => call.url.hostname.endsWith(".aliyuncs.com")).length, 1);
 });
@@ -408,12 +499,20 @@ test("115 HTTP 接口限制外部来源、写入方法及输入，退出清空�
       body: JSON.stringify({ settings: { scanFolderExclusionRules: [`*${video.name}*`], scanVideoExclusionRules: [] } }),
     });
     assert.equal(settings.status, 200);
+    const localOutput = { mode: "fixed", directory: "content://fixture/tree/output", label: "字幕" };
+    const updateOutput = output => fetch(`${url}/api/settings`, {
+      method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ localOutput: output }),
+    });
+    assert.deepEqual((await (await updateOutput(localOutput)).json()).settings.scanFolderExclusionRules, [`*${video.name}*`]);
+    assert.equal((await updateOutput({ ...localOutput, directory: "" })).status, 400);
     assert.deepEqual(await (await fetch(`${url}/api/drive115/scan?parentId=7&folderName=Series`)).json(), scan);
     const videoRules = await fetch(`${url}/api/settings`, {
       method: "PUT", headers: { "content-type": "application/json" },
       body: JSON.stringify({ settings: { scanFolderExclusionRules: [], scanVideoExclusionRules: [`*${video.name}*`] } }),
     });
     assert.equal(videoRules.status, 200);
+    assert.deepEqual((await videoRules.json()).settings.localOutput, localOutput);
     assert.deepEqual((await (await fetch(`${url}/api/drive115/scan?parentId=7`)).json()).files, []);
     assert.equal((await post("save", { resultId: "missing" })).status, 404);
     await post("logout", {});
@@ -562,5 +661,123 @@ test("115 浏览排序包含置顶项和系统目录，并在重新排序后分�
     const { entries } = await drive.browse("7", 0, sort);
     assert.deepEqual(entries.slice(0, 2).map(item => item.name), ["Folder 101", "Folder 100"]);
     assert.equal(entries.at(-1).name, "Folder 2");
+  }
+});
+
+test("115 另存独立核对源视频和目录，按目的目录去重、编号并读回", async () => {
+  const { drive, login, calls, uploads } = memoryFolder([], "8");
+  await login();
+  const folder = { id: "8", name: "测试目录", parentId: "0", accountId: "123" };
+  const save = (source, data, name) => drive.save(source, data, true, "123", folder, name);
+  assert.equal((await save(video, payload)).parentId, "8");
+  assert.ok((await save(video, payload)).duplicate);
+  assert.match((await save(video, { ...payload, buffer: Buffer.from("other") })).fileName, /\.v2\.srt$/);
+  assert.equal((await save(null, payload)).fileName, payload.fileName);
+  assert.equal((await save(null, payload, "Local.mp4")).fileName, "Local.srt");
+  assert.equal(uploads.length, 4);
+  const targets = calls.filter(c => c.url.hostname === "uplb.115.com").map(c => new URLSearchParams(c.options.body).get("target"));
+  assert.deepEqual(targets, Array(4).fill("U_1_8"));
+});
+
+test("115 另选目录在账号、源视频或目录身份改变时禁止上传", async () => {
+  const { drive, login, calls } = memoryFolder([], "8");
+  await login();
+  const folder = { id: "8", name: "测试目录", parentId: "0", accountId: "123" };
+  for (const change of [{ accountId: "9" }, { name: "原名" }, { parentId: "6" }]) {
+    await assert.rejects(drive.save(video, payload, true, "123", { ...folder, ...change }), /输出目录/);
+  }
+  await assert.rejects(drive.save({ ...video, parentId: "8" }, payload, true, "123", folder), /视频已移动/);
+  await assert.rejects(drive.save(null, payload, true, "123", folder, "../x.mp4"), /无效/);
+  assert.ok(!calls.some(c => c.url.hostname === "uplb.115.com"));
+});
+
+test("保存前核对触发 405/429 时同账号停止后续保存、扫描和指纹读取", async () => {
+  for (const status of [405, 429]) {
+    const { drive, login } = fixture();
+    await login();
+    let calls = 0;
+    drive.fetcher = async () => {
+      calls++;
+      return status === 405 ? new Response("", { status, headers: { "Retry-After": "90" } })
+        : Response.json({ state: false, errno: 429 });
+    };
+    const limited = error => error.httpStatus === status && error.retryAt > Date.now();
+    await assert.rejects(drive.save(video, payload), limited);
+    await assert.rejects(drive.save(video, payload), limited);
+    await assert.rejects(drive.directory.page("7", 0, "name-asc"), limited);
+    await assert.rejects(drive.readFile(video.id), limited);
+    assert.equal(calls, 1);
+  }
+});
+
+test("115 扫描 → 本地库匹配、简繁和偏移 → 分次保存、多选查重 → 重扫后继续补版本", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "sf-flow-"));
+  const root = path.join(dataDir, "library");
+  await mkdir(root);
+  const original = "1\n00:00:01,000 --> 00:00:04,000\n" + "門牌測試".repeat(2100) + "\n";
+  const file = path.join(root, "JAC-090.zh.srt");
+  await writeFile(file, original);
+  const { drive, login, uploads } = memoryFolder();
+  await login();
+  const { server, url, library, drive115 } = await startServer({ port: 0, dataDir, drive115Fetch: drive.fetcher });
+  t.after(async () => {
+    library.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  drive115.session = drive.session;
+  drive115.directory.intervalMs = 0;
+  const get = async (endpoint, options) => {
+    const response = await fetch(url + "/api/" + endpoint, options);
+    const result = await response.json();
+    assert.ok(response.ok, JSON.stringify(result).slice(0, 120));
+    return result;
+  };
+  await library.refresh({ add: [root] });
+  const scan = async () => (await get("drive115/scan?parentId=7")).files[0];
+  const video = await scan();
+  assert.deepEqual(video.existingSubtitles, []);
+  const query = new URLSearchParams({ q: "JAC-090", source: "local", videoFileName: video.name, batch: "1", remote115: "1" });
+  const [{ id }] = (await get("search?" + query)).results;
+  const preview = await get("preview?convert=zh-CN&offset=500&id=" + id);
+  assert.match(preview.text, /门牌测试/);
+  const save = offset => get("drive115/save", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ video, resultId: id, accountId: "123", conversion: "zh-CN", offset, matchVideoName: true }) });
+  await save(500);
+  assert.equal(uploads[0].data.toString(), preview.text);
+  assert.equal((await scan()).existingSubtitles.length, 1);
+  const [same, second] = await Promise.all([save(500), save(1500)]);
+  assert.equal(same.duplicate, true);
+  assert.match(second.fileName, /\.v2\.srt$/);
+  assert.match((await save(2500)).fileName, /\.v3\.srt$/);
+  assert.deepEqual((await scan()).existingSubtitles, uploads.map(item => item.name));
+  assert.equal(uploads.length, 3);
+  assert.equal(await readFile(file, "utf8"), original);
+});
+
+test("监测、手动扫描与保存共用目录队列和已确认的页长限制，保存不读旧缓存", async () => {
+  for (const monitorFirst of [true, false]) {
+    const { drive, login, fetcher } = fixture({ existing: true, includePath: true });
+    await login();
+    const limits = [], stages = [];
+    drive.directory.onRead = event => stages.push(event.stage);
+    drive.fetcher = async (address, options) => {
+      const url = new URL(address);
+      if (url.pathname === "/files") {
+        const size = Number(url.searchParams.get("limit"));
+        limits.push(size);
+        if (size > 100) return Response.json({ error: "limit too large" }, { status: 400 });
+      }
+      return fetcher(address, options);
+    };
+    if (monitorFirst) {
+      const root = { id: "7", accountId: "123", parentId: "0", name: "测试目录" };
+      assert.equal((await drive.directory.monitor(root, {})).length, 1);
+      assert.equal((await drive.scanFolder("7", [])).files.length, 1);
+    }
+    assert.equal((await drive.save(video, payload)).duplicate, true);
+    assert.deepEqual(limits, monitorFirst ? [500, 100, 100, 100] : [1000, 100]);
+    assert.deepEqual(stages, monitorFirst ? ["scan", "scan", "scan", "save"] : ["save", "save"]);
   }
 });

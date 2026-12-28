@@ -289,14 +289,25 @@ button:hover,
   gap: 6px;
 }
 
+.search-rail .recent-block {
+  margin-top: 14px;
+  padding-top: 12px;
+}
 .recent-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
+  max-height: 66px;
+  overflow: auto;
 }
 
 .recent-list button {
-  min-height: 28px;
+  max-width: 100%;
+  min-height: 30px;
+  font-size: 13px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   border-color: var(--line);
   background: var(--panel-strong);
   color: var(--ink);
@@ -347,19 +358,11 @@ button:hover,
   white-space: nowrap;
 }
 
-.video-scan-meta label {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 5px;
-  cursor: pointer;
-}
-
-.video-scan-meta input {
-  width: 15px;
-  height: 15px;
+.video-scan-meta select {
+  width: auto;
+  min-height: 32px;
   margin: 0;
-  accent-color: var(--accent);
+  font-size: 12px;
 }
 
 .video-list button {
@@ -378,6 +381,12 @@ button:hover,
 .video-list button.is-active {
   border-color: var(--accent);
   box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.video-list button.is-pinned {
+  position: sticky;
+  top: 0;
+  z-index: 1;
 }
 
 .video-file-line {
@@ -572,6 +581,8 @@ button:disabled {
 
 .results-actions {
   display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   flex: 0 0 auto;
   align-items: center;
   gap: 8px;
@@ -877,7 +888,7 @@ tbody tr.is-active {
   width: 100%;
 }
 
-.preview-actions button {
+.preview-actions button:not(.download-link) {
   border-color: var(--line);
   background: white;
   color: var(--ink);
@@ -1030,15 +1041,20 @@ tbody tr.is-active {
 #drive115Qr { display: block; max-width: 100%; object-fit: contain; margin: 12px auto; background: white; }
 .drive115-path, .drive115-pagination, .drive115-search, .drive115-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0; }
 .drive115-search input { flex: 1 1 150px; min-width: 0; }
+.drive115-controls .secondary-button {
+  background: white;
+  border-color: var(--line);
+  color: var(--accent-dark);
+}
+.drive115-controls .secondary-button:hover:not(:disabled) { background: var(--panel-strong); }
+#drive115SaveLocation { overflow-wrap: anywhere; }
 .drive115-controls select { width: auto; margin: 0; }
 .drive115-scan input { width: 7ch; box-sizing: content-box; }
 .drive115-files { display: grid; gap: 5px; max-height: 40vh; overflow-y: auto; }
 .drive115-files .drive115-file { text-align: left; overflow-wrap: anywhere; width: 100%; }
 .drive115-file-label { padding: 7px 10px; color: var(--muted); overflow-wrap: anywhere; }
 .drive115-target { flex: 0 0 auto; padding: 8px 12px; background: var(--panel-strong); color: var(--accent-dark); font-size: 12px; }
-.drive115-destination { display: flex; gap: 6px; }
-.drive115-destination > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.drive115-destination span { max-width: 45%; }
+.drive115-destination { display: grid; gap: 3px; overflow-wrap: anywhere; max-height: 16vh; overflow-y: auto; }
 .drive115-target button { margin-top: 4px; min-height: 32px; font-size: 12px; }
 
 .about-dialog {
@@ -1222,6 +1238,10 @@ tbody tr.is-active {
 
 .settings-dialog {
   width: min(560px, 100%);
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
 }
 
 .settings-body {
@@ -1308,6 +1328,9 @@ tbody tr.is-active {
 
 .settings-footer {
   gap: 8px;
+  border-top: 1px solid var(--line);
+  padding: 10px 16px;
+  background: white;
 }
 
 .settings-footer #saveSettingsButton {
@@ -1316,7 +1339,7 @@ tbody tr.is-active {
   color: white;
 }
 
-@media (min-width: 761px) and (max-width: 1180px) {
+@media (min-width: 761px) and (max-width: 1263px) {
   .workspace {
     grid-template-columns: 300px minmax(0, 1fr);
     grid-template-rows: minmax(0, 1.08fr) minmax(0, 0.92fr);
@@ -1324,10 +1347,40 @@ tbody tr.is-active {
 
   .preview-pane {
     grid-column: 1 / -1;
+    overflow: auto;
+  }
+
+  .preview-pane .pane-header {
+    flex: none;
+    min-height: 56px;
+    padding: 6px 12px;
+    align-items: center;
+  }
+
+  .preview-pane .pane-header > div:first-child {
+    flex: 1 1 140px;
+  }
+
+  .preview-pane .preview-actions {
+    width: auto;
+    max-width: 100%;
+  }
+
+  .preview-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 0 12px;
+    gap: 0 12px;
+  }
+
+  .preview-tools #libraryTiming {
+    padding: 4px 0;
   }
 
   .preview-text {
-    height: auto;
+    flex: 1 0 100px;
+    padding: 8px 12px;
   }
 }
 
@@ -1688,8 +1741,9 @@ tbody tr.is-active {
     justify-content: space-between;
   }
 
-  #batchDownloadButton {
+  #batchDownloadButton, #saveSelected115Button {
     flex: 1;
+    padding: 0 6px;
   }
 
   .preview-actions {
@@ -1707,6 +1761,7 @@ tbody tr.is-active {
   #syncButton, #cancelSyncButton { grid-area: sync; }
   #downloadButton { grid-area: download; }
   #save115Button { grid-area: cloud; }
+  .preview-actions #save115Button { white-space: normal; line-height: 1.3; }
 
   .preview-actions button {
     min-width: 0;
@@ -1722,8 +1777,9 @@ tbody tr.is-active {
 }
 
 .scan-range { font-size: 12px; margin: 6px 0; }
-.scan-range summary { cursor: pointer; }
-.scan-range input { width: 6em; }
+.scan-range { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.scan-range h3, .scan-range p { flex-basis: 100%; }
+.scan-range input { width: 5em; padding: 4px; }
 #syncOptions:not([hidden]), #drive115LoginPanel details[open] { padding: 6px 0; font-size: 13px; }
 #referenceLabel { overflow-wrap: anywhere; }
 #driveCookie { max-width: 100%; }
@@ -1732,3 +1788,101 @@ tbody tr.is-active {
 .batch-filter button { grid-column: 1 / -1; }
 #driveRemember { width: auto; height: auto; }
 #syncOptions { overflow-wrap: anywhere; }
+
+#outputSettings { margin: 8px 0; }
+#outputSettings .section-title { gap: 6px; flex-wrap: wrap; }
+#outputSettings select { min-width: 0; flex: 1; width: auto; }
+#outputLabel, #cloudBatchNaming, #reviewOutput { overflow-wrap: anywhere; margin: 4px 0; }
+
+#libraryRoots > div { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 6px; overflow-wrap: anywhere; }
+#libraryRoots button { flex: none; }
+#libraryTiming { padding: 8px 12px; font-size: 12px; }
+#libraryTiming:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+#libraryTiming .muted { flex: 1 0 16em; }
+#libraryTiming label { white-space: nowrap; }
+#libraryOffset { width: 9em; margin: 0 6px; }
+
+
+#monitorPanel .section-actions { margin: 8px 0; flex-wrap: wrap; }
+#monitorPanel button { min-height: 30px; padding: 4px 9px; }
+#monitorPanel p { font-size: 12px; line-height: 1.55; margin: 6px 0; }
+
+.rail-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  margin: 10px 0;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--panel-strong);
+}
+.rail-tools button {
+  flex: 1 1 auto;
+  min-height: 32px;
+  padding: 4px 2px;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.rail-tools button:hover, .rail-tools button[aria-expanded="true"] {
+  color: var(--accent-dark);
+  background: white;
+  box-shadow: 0 1px 4px #233a251c;
+}
+.rail-tools .active { color: var(--accent); }
+.tool-pane, #libraryNotice {
+  margin: 10px 0;
+  padding: 4px 2px 12px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.tool-pane h3 { margin: 2px 0 8px; font-size: 14px; }
+.tool-pane p, .tool-pane [role="status"] { color: var(--muted); line-height: 1.5; margin: 6px 0; font-size: 12px; }
+.tool-pane .section-actions { flex-wrap: wrap; margin: 8px 0; }
+.tool-pane button, #libraryTiming button { min-height: 30px; padding: 4px 9px; font-size: 13px; }
+#libraryPanel { padding-bottom: 10px; border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+#driveLibraryList button { flex: none; }
+#driveLibraryList button:last-child, #libraryRoots button { background: white; border-color: var(--line); color: var(--muted); }
+#driveLibraryProgress:empty, #driveLibraryStatus:empty { display: none; }
+#driveLibraryProgress { overflow-wrap: anywhere; font-size: 13px; }
+#driveLibraryProgress button, #driveLibraryStatus button { margin: 3px; }
+#libraries:not([hidden]) ~ #libraryNotice { display: none; }
+.batch-main label:last-child { grid-column: 1 / -1; }
+.batch-main { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.batch-extra summary { cursor: pointer; font-size: 13px; color: var(--muted); padding: 4px 0; }
+.batch-extra[open] { display: grid; gap: 8px; }
+.batch-extra .batch-settings { margin-top: 6px; }
+.batch-extra .batch-settings:first-of-type label { display: flex; align-items: center; }
+.source-field { display: flex; gap: 8px; align-items: center; }
+.source-field select { flex: 1; width: auto; }
+#drive115Browser .folder-actions button { font-size: 13px; padding: 5px 9px; }
+@media (max-width: 600px) {
+  .rail-tools button { min-height: 38px; font-size: 13px; color: var(--ink); }
+  #drive115Browser .folder-actions { gap: 4px; }
+  #drive115Browser .folder-actions button { flex: 1 1 auto; padding: 4px; font-size: 12px; }
+}
+
+.tool-pane :is(h3, p, [role="status"], .section-actions):empty { display: none; }
+#monitorInterval { width: 76px; min-height: 30px; }
+
+#sourceAccounts { font-size: 13px; }
+#sourceAccounts summary { font-weight: 700; cursor: pointer; }
+#sourceAccounts .account-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+#sourceAccounts button { min-height: 30px; padding: 4px 10px; }
+#sourceAccounts input[type="checkbox"] { width: auto; vertical-align: middle; }
+#sourceAccounts input[type="password"] { width: 100%; min-width: 0; }
+#tokenSlot { margin-top: 12px; }
+#accountStatus, #avStatus { color: var(--muted); overflow-wrap: anywhere; }
+
+[data-av-sample] { font-size: 12px; min-height: 24px; padding: 2px 6px; }
+.av-sample:not([hidden]) { display: block; white-space: pre-wrap; max-height: 180px; overflow: auto; overflow-wrap: anywhere; }

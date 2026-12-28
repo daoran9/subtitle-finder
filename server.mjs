@@ -1,3 +1,4 @@
+import { SourceAccounts, loggedIn, avLimit, assrtIssue } from "./lib/source-accounts.mjs";
 import { AsyncLocalStorage } from "async_hooks";
 import { createHash } from "crypto";
 import { lookup as dnsLookup } from "dns";
@@ -13,12 +14,16 @@ import iconv from "iconv-lite";
 import SevenZip from "7z-wasm";
 import unrar from "node-unrar-js";
 import packageInfo from "./package.json" with { type: "json" };
+import { SubtitleLibrary, shiftLocalSubtitle } from "./lib/subtitle-library.mjs";
 import { createRuntimeStore } from "./lib/runtime-store.mjs";
 import { TEXT_SUBTITLE_EXTENSIONS as SUBTITLE_EXTENSIONS } from "./public/media-library.js";
+export { mobileSubtitleLibrary } from "./lib/subtitle-library.mjs";
 export { mobileStorage } from "./lib/drive115-vault.mjs";
+import { DriveLibrary } from "./lib/drive115-library.mjs";
 import { driveVault } from "./lib/drive115-vault.mjs";
 import { openDriveFile, fingerprintRanges, readDriveSubtitle } from "./lib/drive115-read.mjs";
 import { Drive115 } from "./lib/drive115.mjs";
+import { directoryController } from "./lib/drive115-directory.mjs";
 import { markupFormat, markupToSrt } from "./lib/subtitle-markup.mjs";
 import {
   buildConvertedSubtitleFileName,
@@ -42,11 +47,40 @@ const DEFAULT_PORT = Number(process.env.PORT || 8765);
 const REQUEST_TIMEOUT_MS = 16000;
 const SOURCE_SEARCH_TIMEOUT_MS = 6000;
 const OVERALL_SEARCH_TIMEOUT_MS = 12000;
-const ADDIC7ED_TIMEOUT_MS = 9000;
+const ADDIC7ED_TIMEOUT_MS = 45000;
+const addicLanguages = new Map(Object.entries({
+  "en": "English",
+  "ja": "Japanese",
+  "zh-CN": "Chinese (Simplified)",
+  "zh-TW": "Chinese (Traditional)",
+  "fr": "French",
+  "es": "Spanish",
+  "es-419": "Spanish (Latin America)",
+  "it": "Italian",
+  "de": "German",
+  "pt": "Portuguese",
+  "pt-BR": "Portuguese (Brazilian)",
+  "ru": "Russian",
+  "ar": "Arabic",
+  "tr": "Turkish",
+  "nl": "Dutch",
+  "pl": "Polish",
+  "sv": "Swedish",
+  "bg": "Bulgarian",
+  "ro": "Romanian",
+  "el": "Greek",
+  "hu": "Hungarian"
+}));
 const SUBHD_SEARCH_TIMEOUT_MS = 24000;
 const SUBHD_SESSION_RETRY_DELAY_MS = 350;
 const RESULT_CACHE = new Map();
+let library, cloudLibrary;
 const SUBTITLE_PAYLOAD_CACHE = new Map();
+const pendingSubtitleReads = new Map();
+// 站点未声明重置时刻。只记住实际收到的日限额，冷读取由用户手动重试。
+const sourceAccess = new AsyncLocalStorage();
+let accounts;
+const AV_QUOTA_MESSAGE = "AVSubtitles 今日匿名下载额度已用完，请稍后手动重试或改用其他来源";
 const STRICT_CATALOG_SOURCE_KEYS = new Set(["thunder", "subtitlecat", "avsubtitles", "aiyi", "subhd", "tvsubtitles"]);
 const SEARCH_CACHE_TTL_MS = 30 * 60 * 1000;
 const SEARCH_CACHE_PARTIAL_TTL_MS = 5 * 60 * 1000;
@@ -161,15 +195,31 @@ export async function startServer(options = {}) {
 
   // 1.2 初始化搜索缓存和批量任务存储
   const dataDir = options.dataDir || process.env.SUBTITLE_FINDER_DATA_DIR || path.join(__dirname, ".subtitle-finder-data");
+  accounts = new SourceAccounts(dataDir, options.secureStorage, fetchWithTimeout);
+  RESULT_CACHE.clear();
+  addicPages.clear();
+  SUBTITLE_PAYLOAD_CACHE.clear();
   runtimeStore = createRuntimeStore(dataDir);
   await runtimeStore.initialize();
   runtimePreferences = await runtimeStore.readPreferences();
-  const drive115 = new Drive115(options.drive115Fetch, options.secureStorage ? driveVault(dataDir, options.secureStorage) : null);
+  library = await new SubtitleLibrary(dataDir, options.mobileLibrary).open();
+  const drive115 = new Drive115(options.drive115Fetch, options.secureStorage ? driveVault(dataDir, options.secureStorage) : null, {
+    checkpoint: options.secureStorage && (key => driveVault(dataDir, options.secureStorage, `drive115-scan-${key}.bin`)),
+    onRead: row => logger.info("115 目录读取", row),
+  });
+
+  cloudLibrary = new DriveLibrary(drive115, options.secureStorage &&
+    (key => driveVault(dataDir, options.secureStorage, `drive115-library-${key}.bin`)));
+
+  const hasDriveLibrary = options.secureStorage && (await fsPromises.readdir(dataDir).catch(() => []))
+    .some(name => /^drive115-library-[a-f0-9]{64}\.bin$/.test(name));
+  drive115.hasSavedLibrary = Boolean(hasDriveLibrary);
 
   // 1.3 创建 HTTP 服务
   const server = createServer(async (req, res) => {
     try {
-      await routeRequest(req, res, drive115);
+      const authorized = req.headers["x-source-session"] === accounts.key;
+      await sourceAccess.run(authorized, () => routeRequest(req, res, drive115));
     } catch (error) {
       logger.error("请求处理失败", error);
       sendJson(res, 500, { error: "服务内部错误", detail: String(error?.message || error) });
@@ -190,7 +240,8 @@ export async function startServer(options = {}) {
   runtimePort = typeof address === "object" && address ? address.port : port;
   const url = `http://${host}:${runtimePort}`;
   logger.info(`服务启动完成: ${url}`);
-  return { server, host, port: runtimePort, url, drive115 };
+  server.once("close", library.close.bind(library));
+  return { server, host, port: runtimePort, url, drive115, library, accounts };
 }
 
 // 只取消本次搜索或校验发起的读取，不影响同一批次的其他任务及已开始的保存。
@@ -242,6 +293,43 @@ async function routeRequest(req, res, drive115) {
     return;
   }
 
+  if (["/api/source-account", "/api/library", "/api/search", "/api/preview", "/api/download", "/api/validate"].includes(url.pathname)) {
+    const allowed = [`http://127.0.0.1:${runtimePort}`, `http://localhost:${runtimePort}`, "http://localhost", "https://localhost", "capacitor://localhost"];
+    if ((req.headers.origin && !allowed.includes(req.headers.origin)) || !allowed.includes("http://" + req.headers.host)) {
+      return sendJson(res, 403, { error: "不允许的请求来源" });
+    }
+  }
+  if (url.pathname === "/api/source-account") {
+    res.setHeader("Cache-Control", "no-store");
+    if (!sourceAccess.getStore() || req.method !== "POST") return sendJson(res, 403, { error: "请在应用内管理账号" });
+    try {
+      const body = await readJsonRequest(req, 2048);
+      const status = await accounts.change(body);
+      if (["addicLogin", "addicLogout"].includes(body.action)) {
+        addicPages.clear();
+        for (const [id, result] of RESULT_CACHE) if (result.source === "addic7ed") {
+          RESULT_CACHE.delete(id);
+          for (const key of SUBTITLE_PAYLOAD_CACHE.keys()) if (key.startsWith(id + "|")) SUBTITLE_PAYLOAD_CACHE.delete(key);
+        }
+      }
+      if (["login", "logout", "forget", "check"].includes(body.action)) {
+        const av = ["login", "logout"].includes(body.action);
+        for (const [id, result] of RESULT_CACHE) {
+          if (av ? result.source !== "avsubtitles" : !result.assrtToken || result.assrtToken === accounts.token) continue;
+          if (!av) RESULT_CACHE.delete(id);
+          for (const key of SUBTITLE_PAYLOAD_CACHE.keys()) if (key.startsWith(id + "|")) SUBTITLE_PAYLOAD_CACHE.delete(key);
+        }
+      }
+      return sendJson(res, 200, status);
+    } catch (error) {
+      return sendJson(res, 400, { error: redactSensitiveUrl(error.message) });
+    }
+  }
+  if (url.pathname === "/api/library") {
+    if (req.method === "POST" && library.mobile) return sendJson(res, 200, await library.refresh());
+    return sendJson(res, 200, library.status());
+  }
+
   // 2.2 健康检查
   if (url.pathname === "/api/health") {
     sendJson(res, 200, { ok: true, port: runtimePort, version: packageInfo.version });
@@ -260,6 +348,7 @@ async function routeRequest(req, res, drive115) {
 
   // 2.3 搜索字幕
   if (url.pathname === "/api/search") {
+    if (sourceAccess.getStore() && accounts.yifyBrowser && url.searchParams.get("source") === "yify") res.setTimeout(320000);
     await withRemoteReads(() => handleSearch(req, url, res), res);
     logger.info("请求分发完成: search");
     return;
@@ -267,6 +356,9 @@ async function routeRequest(req, res, drive115) {
 
   // 2.4 预览字幕
   if (url.pathname === "/api/preview") {
+    // Android 内置 Node 默认 120 秒断开，浏览器重发会打断仍在进行的手动验证。
+    if (sourceAccess.getStore() && (url.searchParams.get("resumeSubHd") === "1" ||
+        (accounts.yifyBrowser && RESULT_CACHE.get(url.searchParams.get("id"))?.source === "yify"))) res.setTimeout(320000);
     await withRemoteReads(() => handlePreview(url, res), res);
     logger.info("请求分发完成: preview");
     return;
@@ -363,25 +455,41 @@ async function handleDrive115(req, res, url, drive) {
     return;
   }
   const action = url.pathname.slice("/api/drive115/".length);
+  const controller = directoryController();
+  const cancel = () => controller.abort();
+  res.once("close", cancel);
   try {
-    if (req.method === "GET" && action === "status") return sendJson(res, 200, await drive.restore());
+    if (req.method === "GET" && action === "library") {
+      if (url.searchParams.has("restore") && drive.hasSavedLibrary && !drive.session) await drive.restore(controller.signal);
+      return sendJson(res, 200, cloudLibrary.status());
+    }
+    if (req.method === "GET" && action === "status") return sendJson(res, 200, await drive.restore(controller.signal));
     if (req.method === "GET" && (action === "files" || action === "search")) {
       const parentId = url.searchParams.get("parentId") || "0";
       const offset = Number(url.searchParams.get("offset") || 0);
       const sort = url.searchParams.get("sort") ?? undefined;
       const page = action === "search"
-        ? await drive.search(parentId, url.searchParams.get("q"), offset, sort)
-        : await drive.browse(parentId, offset, sort);
+        ? await drive.search(parentId, url.searchParams.get("q"), offset, sort, controller.signal)
+        : await drive.browse(parentId, offset, sort, { signal: controller.signal, fresh: url.searchParams.get("fresh") === "1" });
       return sendJson(res, 200, page);
     }
-    if (req.method === "GET" && action === "scan") {
+    if (req.method === "GET" && (action === "scan" || action === "scan-status")) {
       const parentId = url.searchParams.get("parentId");
+      const folderName = url.searchParams.get("folderName") || "";
+      const { scanFolderExclusionRules, scanVideoExclusionRules } = runtimePreferences;
+      if (action === "scan-status") {
+        const key = drive.directory.scope(parentId, folderName, scanFolderExclusionRules, scanVideoExclusionRules);
+        return sendJson(res, 200, { progress: drive.directory.status(key, url.searchParams.get("selected")) });
+      }
+      // Android Node 12 默认 120 秒断开空闲连接。整轮扫描只在末尾返回，单页仍有超时并支持取消。
+      res.setTimeout(0);
       const start = url.searchParams.get("start")?.trim();
       const end = url.searchParams.get("end")?.trim();
-      return sendJson(res, 200, await drive.scanFolder(parentId, runtimePreferences.scanFolderExclusionRules, url.searchParams.get("folderName"), {
+      return sendJson(res, 200, await drive.scanFolder(parentId, scanFolderExclusionRules, folderName, {
+        signal: controller.signal, resume: url.searchParams.get("resume"),
         start: start ? Number(start) : undefined,
         end: end ? Number(end) : undefined,
-        videoExclusionRules: runtimePreferences.scanVideoExclusionRules,
+        videoExclusionRules: scanVideoExclusionRules,
       }));
     }
     if (req.method === "GET" && action === "qr-image") {
@@ -393,9 +501,11 @@ async function handleDrive115(req, res, url, drive) {
     if (req.method !== "POST") return sendJson(res, 405, { error: "请求方法不支持" });
     if (!/^application\/json\b/i.test(req.headers["content-type"] || "")) return sendJson(res, 415, { error: "需要 JSON 请求" });
     const body = await readJsonRequest(req, 16 * 1024);
+    if (action === "library") return sendJson(res, 200, cloudLibrary.command(body));
     if (action === "fingerprint") return sendJson(res, 200, await fingerprintRanges(await openDriveFile(drive, body.item, true)));
     if (action === "subtitle") {
-      const bytes = await readDriveSubtitle(drive, body.item);
+      const bytes = await drive.directory.read("subtitle", 0, 1,
+        () => readDriveSubtitle(drive, body.item, controller.signal), controller.signal);
       const decoded = decodeSubtitle(bytes, "", body.language || "zh-CN");
       const markup = markupFormat(decoded.text);
       const text = markup ? markupToSrt(decoded.text, body.language) : decoded.text;
@@ -404,6 +514,15 @@ async function handleDrive115(req, res, url, drive) {
       if (!validation.valid) throw new Error(validation.message);
       return sendJson(res, 200, { text, fileName, cueCount: validation.cueCount });
     }
+    if (action === "monitor") {
+      if (!drive.session) {
+        const restored = await drive.restore(controller.signal);
+        if (restored.restoreError) return sendJson(res, 400, { error: restored.restoreError, transient: restored.transient });
+      }
+      res.setTimeout(0);
+      const files = await drive.directory.monitor(body.root, body.rules, body.parentId, controller.signal);
+      return sendJson(res, 200, { files });
+    }
     if (action === "login") return sendJson(res, 200, await drive.begin(body.app, body.remember === true));
     if (action === "cookie") return sendJson(res, 200, await drive.loginCookie(body.cookie, body.remember === true));
     if (action === "poll") return sendJson(res, 200, await drive.poll(body.id));
@@ -411,18 +530,38 @@ async function handleDrive115(req, res, url, drive) {
     if (action === "save") {
       const result = RESULT_CACHE.get(String(body.resultId || ""));
       if (!result) return sendJson(res, 404, { error: "字幕结果已过期，请重新搜索" });
-      const { matchVideoName } = runtimePreferences;
-      const { payload } = await getValidatedSubtitlePayload({ ...result }, String(body.language || "zh-CN"), normalizeConversionTarget(body.conversion), { forSave: true });
-      const customName = matchVideoName && ["media-server", "emby", "jellyfin", "plex"].includes(body.namingPreset);
-      const named = customName ? { ...payload, fileName: buildSubtitleBaseName(body.video.name, {
+      const matchVideoName = typeof body.matchVideoName === "boolean" ? body.matchVideoName : runtimePreferences.matchVideoName;
+      let validated;
+      try {
+        validated = await getValidatedSubtitlePayload({ ...result }, String(body.language || "zh-CN"),
+          normalizeConversionTarget(body.conversion), { forSave: true, offset: body.offset });
+      } catch (error) {
+        const failure = subtitleFailure(error);
+        return sendJson(res, 400, { ...failure, error: failure.detail });
+      }
+      const { payload } = validated;
+      const sourceName = body.video?.name || String(body.localName || "");
+      const customName = sourceName && matchVideoName && ["media-server", "emby", "jellyfin", "plex"].includes(body.namingPreset);
+      const named = customName ? { ...payload, fileName: buildSubtitleBaseName(sourceName, {
         preset: body.namingPreset, language: normalizeConversionTarget(body.conversion) || body.language || "zh-CN",
         source: result.source, languageProfile: result.languageProfile || {},
       }) + path.extname(payload.fileName) } : payload;
-      return sendJson(res, 200, await drive.save(body.video, named, matchVideoName && !customName, body.accountId, body.version));
+      return sendJson(res, 200, await drive.save(body.video, named, matchVideoName && !customName, body.accountId, body.destination, sourceName));
     }
     sendJson(res, 404, { error: "未找到接口" });
   } catch (error) {
-    sendJson(res, 400, { error: String(error.message || "115 操作失败") });
+    if (res.destroyed) return;
+    const directory = ["files", "search", "scan", "monitor", "library"].includes(action);
+    if (!directory && error.httpStatus && ["fingerprint", "subtitle", "save"].includes(action)) {
+      logger.warn("115 请求未完成", { stage: action, status: error.httpStatus });
+    }
+    const status = directory && error.httpStatus >= 400 && error.httpStatus <= 599 ? error.httpStatus : 400;
+    sendJson(res, status, { error: String(error.message || "115 操作失败"),
+      stage: action, upstreamStatus: error.httpStatus, retryAt: error.retryAt, writeUnknown: error.writeUnknown,
+      transient: action === "monitor" && !error.retryAt && (error.network || error.retryablePage) || undefined,
+      progress: action === "scan" ? error.progress : undefined });
+  } finally {
+    res.removeListener("close", cancel);
   }
 }
 
@@ -450,7 +589,8 @@ async function handleSearch(req, url, res) {
   const releaseName = (url.searchParams.get("releaseName") || videoFileName || query).trim();
   const requestedCatalogCode = (url.searchParams.get("catalogCode") || "").trim();
   const videoDurationMs = clamp(Number(url.searchParams.get("videoDurationMs") || 0), 0, 24 * 60 * 60 * 1000);
-  const assrtToken = String(req.headers["x-assrt-token"] || "").trim().slice(0, 256);
+  if (sourceAccess.getStore() && ["all", "avsubtitles", "assrt"].includes(source)) accounts.restore();
+  const assrtToken = String(req.headers["x-assrt-token"] || (sourceAccess.getStore() && accounts.token) || "").trim().slice(0, 256);
   const metadataAliases = url.searchParams.getAll("alias").map((item) => String(item || "").trim()).filter(Boolean).slice(0, 8);
   const requestedEpisode = parseEpisodeQuery(query);
   const catalogIdentity = extractAvIdentity(requestedCatalogCode || query, {
@@ -477,8 +617,13 @@ async function handleSearch(req, url, res) {
 
   // 3.2 优先复用相同搜索条件的有效缓存
   const batch = url.searchParams.get("batch") === "1";
+  const automatic = batch && url.searchParams.get("automatic") === "1";
+  if (source === "addic7ed" && sourceAccess.getStore()) accounts.restore();
+  const addicSession = source === "addic7ed" && sourceAccess.getStore() && accounts.addic;
+  const privateAv = sourceAccess.getStore() && (accounts.av.cookie || accounts.av.guestCookie) && (source === "avsubtitles" || source === "all");
   const searchCacheKey = buildSearchCacheKey({
-    batch,
+    avSession: addicSession ? createHash("sha256").update(addicSession).digest("hex") : privateAv ? createHash("sha256").update(accounts.av.cookie || accounts.av.guestCookie).digest("hex") : undefined,
+    batch, automatic,
     query,
     source,
     language,
@@ -493,10 +638,51 @@ async function handleSearch(req, url, res) {
     metadataAliases,
     assrtToken,
   });
+  // 在线缓存不保存本地文件信息。每次都从当前快照合并候选。
+  function includeLibrary(online) {
+    for (const [key, label, lib] of [["local", "本地库", library], ["drive115", "115 字幕库", cloudLibrary]]) {
+      if (source === key || (source === "all" && lib.status().roots.length)) {
+        online = mergeLibrary(online, key, label, lib);
+      }
+    }
+    return online;
+  }
+  function mergeLibrary(online, key, label, lib) {
+    const start = Date.now();
+    const context = { query, language, requestedEpisode, releaseName, catalogIdentity, videoDurationMs };
+    const localVideoName = !batch && url.searchParams.get("manualQuery") === "1" ? "" : requestedVideoFileName;
+    const local = lib.search({ query, videoFileName: localVideoName, automatic, limit })
+      .map(row => attachQualityScore(row, context));
+    const status = lib.status();
+    const message = status.errors.join("；") || (!status.roots.length ? "请先添加字幕目录" : status.busy ? "索引更新中" : "");
+    const elapsed = Date.now() - start;
+    const fields = publicSearchResults(local, language);
+    // 保持在线来源已有的片名和剧集顺序，精确本地命中优先保留一个展示位。
+    const results = online.results.slice();
+    let position = 0;
+    for (const item of fields.results) {
+      if (item.manualOnly) position = results.length;
+      while (position < results.length && (results[position].qualityScore || 0) > (item.qualityScore || 0)) position++;
+      results.splice(position++, 0, item);
+    }
+    if (fields.results.length && !fields.results[0].manualOnly && !results.slice(0, limit).some(item => item.source === key)) {
+      results.splice(limit - 1, 0, fields.results[0]);
+    }
+    return { ...online, count: Math.min(limit, results.length), results: results.slice(0, limit),
+      excludedCount: online.excludedCount + fields.excludedCount,
+      sourceStats: [{ source: key, sourceLabel: label, count: fields.count, matchedCount: fields.count,
+        status: status.errors.length ? "error" : "done", statusLabel: message || "完成", message,
+        durationMs: elapsed, duration: elapsed + " ms" }, ...online.sourceStats],
+      errors: status.errors.length ? [message, ...online.errors] : online.errors };
+  }
+  if (source === "local" || source === "drive115") {
+    sendJson(res, 200, includeLibrary({ query, source, language, results: [], count: 0, errors: [], excludedCount: 0, sourceStats: [], cached: false }));
+    return;
+  }
   const cachedSearch = url.searchParams.get("refresh") === "1" ? null : runtimeStore?.getSearch(searchCacheKey);
   if (cachedSearch?.value) {
-    const cachedPayload = restoreCachedSearchPayload(cachedSearch.value, cachedSearch.createdAt);
-    sendJson(res, 200, cachedPayload);
+    const cachedPayload = restoreCachedSearchPayload(cachedSearch.value, cachedSearch.createdAt, automatic);
+    sendJson(res, 200, includeLibrary(cachedPayload));
     logger.info(`搜索字幕完成: 缓存 ${cachedPayload.count} 条`);
     return;
   }
@@ -511,7 +697,10 @@ async function handleSearch(req, url, res) {
     catalogIdentity,
   });
   const selectedSources = buildSelectedSearchSources({
-    batch,
+    // 手机单源搜索直接使用原站 WebView，综合与无人值守任务不打开窗口。
+    resumeYify: !!(accounts.yifyBrowser && sourceAccess.getStore() && !batch && source === "yify"),
+    resumeAv: sourceAccess.getStore() && url.searchParams.get("resumeAv") === "1" && !automatic && source === "avsubtitles",
+    batch, automatic,
     source,
     queryVariants: searchIntent.generalVariants,
     catalogVariants: searchIntent.catalogVariants,
@@ -550,6 +739,11 @@ async function handleSearch(req, url, res) {
     buildSourceStats(selectedSources, settled, filteredBuckets, searchIntent.generalVariants),
     buildUnavailableSourceStats({ source, shooterHash, thunderCid })
   );
+  const failedAv = sourceStats.find(item => item.source === "avsubtitles" && item.status === "error");
+  if (failedAv && catalogIdentity) {
+    const params = new URLSearchParams({ search: catalogIdentity.canonicalCode, category: "jav", language: getAvSubtitlesLanguageCode(language) });
+    failedAv.sitePage = AV_SUBTITLES_BASE_URL + "/search_results.php?" + params;
+  }
   const errors = sourceStats
     .filter((item) => item.status !== "done" && item.status !== "skipped")
     .map((item) => `${item.sourceLabel}: ${item.message}`);
@@ -565,20 +759,20 @@ async function handleSearch(req, url, res) {
     videoDurationMs,
     balanced: source === "all",
   });
-  const resultFields = publicSearchResults(internalResults);
+  const resultFields = publicSearchResults(internalResults, language, automatic);
 
   // 3.5 只缓存至少有一个来源完成的搜索，纯超时或纯失败结果允许用户立即重试
   const searchPayload = { query, source, language, variants: searchIntent.generalVariants, internalResults, errors, sourceStats };
   const hasCompletedSource = sourceStats.some((item) => item.status === "done");
   const searchTtlMs = errors.length || !internalResults.length ? SEARCH_CACHE_PARTIAL_TTL_MS : SEARCH_CACHE_TTL_MS;
-  if (hasCompletedSource) {
-    await runtimeStore?.setSearch(searchCacheKey, searchPayload, { ttlMs: searchTtlMs, persist: !assrtToken });
+  if (hasCompletedSource && !(assrtToken && accounts.notice)) {
+    await runtimeStore?.setSearch(searchCacheKey, searchPayload, { ttlMs: searchTtlMs, persist: !assrtToken && !privateAv && !addicSession });
   } else {
     logger.info("搜索缓存跳过: 没有完成来源");
   }
 
   // 3.6 返回结果
-  sendJson(res, 200, {
+  sendJson(res, 200, includeLibrary({
     query,
     source,
     language,
@@ -588,7 +782,7 @@ async function handleSearch(req, url, res) {
     errors,
     sourceStats,
     cached: false,
-  });
+  }));
   logger.info(`搜索字幕完成: ${resultFields.count} 条`);
 }
 
@@ -611,6 +805,7 @@ function buildSearchCacheKey(options) {
     query: String(options.query || "").normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim(),
     source: options.source,
     batch: options.batch,
+    automatic: options.automatic || undefined,
     language: options.language,
     limit: options.limit,
     shooterHash: options.shooterHash,
@@ -621,14 +816,14 @@ function buildSearchCacheKey(options) {
     catalogSearchMode: options.catalogSearchMode,
     videoDurationMs: options.videoDurationMs,
     metadataAliases: [...(options.metadataAliases || [])].map((item) => item.normalize("NFKC").toLowerCase()).sort(),
-    tokenDigest,
+    tokenDigest, avSession: options.avSession,
   });
   const key = createHash("sha256").update(value).digest("hex");
   logger.info("生成搜索缓存键完成", key.slice(0, 12));
   return key;
 }
 
-function restoreCachedSearchPayload(value, createdAt) {
+function restoreCachedSearchPayload(value, createdAt, automatic) {
   /*
    * ================================================================================
    * 步骤3.8：恢复搜索缓存结果
@@ -645,7 +840,7 @@ function restoreCachedSearchPayload(value, createdAt) {
     source: value.source || "all",
     language: value.language || "zh-CN",
     variants: Array.isArray(value.variants) ? value.variants : [],
-    ...publicSearchResults(Array.isArray(value.internalResults) ? value.internalResults : []),
+    ...publicSearchResults(Array.isArray(value.internalResults) ? value.internalResults : [], value.language || "zh-CN", automatic),
     errors: Array.isArray(value.errors) ? value.errors : [],
     sourceStats: Array.isArray(value.sourceStats) ? value.sourceStats : [],
     cached: true,
@@ -655,11 +850,16 @@ function restoreCachedSearchPayload(value, createdAt) {
   return result;
 }
 
-function publicSearchResults(internalResults) {
+function publicSearchResults(internalResults, language, automatic) {
   const keywords = splitSubtitleKeywords(runtimePreferences.subtitleExclusionKeywords);
   const results = internalResults
     .filter((result) => !findSubtitleKeyword(keywords, repairMojibakeText(result.title), result.fileName))
-    .map(cacheResult);
+    .map(result => {
+      const item = cacheResult(result, language);
+      // 手动挑选时仅在用户预览后消耗详情配额，自动匹配仍需校验正文。
+      if (!automatic && item.usesToken) item.deferred = !hasSubtitleRead(item, language);
+      return item;
+    });
   return { results, count: results.length, excludedCount: internalResults.length - results.length };
 }
 
@@ -711,6 +911,62 @@ class SubtitleReadError extends Error {
     this.responseType = responseType;
     this.invalidContent = invalidContent;
   }
+}
+
+function requiresSiteVerification(text) {
+  return /cf-chl-|g-recaptcha|hcaptcha|请完成.{0,6}验证|verify you are human/i.test(text);
+}
+
+function avQuotaMessage() {
+  return accounts.av.cookie ? "AVSubtitles 账号额度已用完，请稍后手动重试" : AV_QUOTA_MESSAGE;
+}
+
+function checkDownloadPage(html, source) {
+  const text = stripTags(html).replace(/\s+/g, " ");
+  if (source === "avsubtitles" && avLimit(text)) {
+    accounts.av.limited = true;
+    throw new SubtitleReadError(avQuotaMessage(), { stage: "quota" });
+  }
+  if (/download limit exceeded|you have reached your download limit/i.test(text)) {
+    throw new SubtitleReadError("原站下载额度已用完，请稍后重试", { stage: "rate-limit" });
+  }
+  if (/please (?:log ?in|sign in) to download|请先登录后?下载|登录后才能下载/i.test(text)) {
+    throw new SubtitleReadError("请先在原站登录", { stage: "login" });
+  }
+  if (requiresSiteVerification(html)) {
+    throw new SubtitleReadError("需要在原站完成验证", { stage: "verification" });
+  }
+}
+
+function subtitleFailure(error) {
+  let detail = String(error?.message || error);
+  let failureKind = error.stage;
+  const status = error.httpStatus || Number(/^HTTP (\d{3})\b/i.exec(detail)?.[1]);
+  if (error instanceof SubtitleExcludedError) failureKind = "excluded";
+  else if (error instanceof SubtitleTooSmallError) failureKind = "too-small";
+  else if (error.invalidContent) failureKind = "invalid";
+  else if (status === 403 || status === 401) {
+    failureKind = "access-denied";
+    detail = `来源拒绝访问（HTTP ${status}），请到原站查看`;
+  } else if (status === 429) {
+    failureKind = "rate-limit";
+    detail = "来源请求过于频繁（HTTP 429），请稍后重试";
+  } else if (status >= 500) {
+    failureKind = "unavailable";
+    detail = `来源暂不可用（HTTP ${status}），请稍后重试`;
+  } else if (status === 408 || /超时|timeout/i.test(detail)) {
+    failureKind = "timeout";
+    if (status === 408) detail = "来源请求超时（HTTP 408），请稍后重试";
+  } else if (status === 404 || status === 410) {
+    failureKind = "no-link";
+    detail = "字幕链接已失效，请重新搜索";
+  } else if (/请求失败|连接被重置|解析失败|网络|ECONN|ENET|EPIPE|fetch failed/i.test(detail)) failureKind = "network";
+  else if (!["deferred", "quota", "login", "rate-limit", "unavailable", "no-link", "webpage", "verification", "restricted"].includes(failureKind)) failureKind = "read-error";
+  return {
+    valid: false, failureKind, detail, resumeAv: error.resumeAv || undefined, error: "字幕校验失败",
+    excluded: failureKind === "excluded", tooSmall: failureKind === "too-small",
+    manualVerification: failureKind === "verification" || undefined, invalidContent: failureKind === "invalid",
+  };
 }
 
 function logSubtitleReadFailure(result, error) {
@@ -793,7 +1049,11 @@ async function handleAppSettings(req, res) {
   if (req.method === "PUT") {
     try {
       const body = await readJsonRequest(req, 256 * 1024);
-      const result = await runtimeStore?.writePreferences(body?.settings);
+      // 目录选择器只更新本地输出，保留设置面板中的词库、扫描规则等字段。
+      const settings = body?.localOutput
+        ? { ...runtimePreferences, localOutput: body.localOutput }
+        : { ...body?.settings, localOutput: runtimePreferences.localOutput };
+      const result = await runtimeStore?.writePreferences(settings);
       runtimePreferences = result?.preferences || runtimePreferences;
       sendJson(res, 200, { saved: true, settings: runtimePreferences, updatedAt: result?.updatedAt || Date.now() });
       logger.info("处理通用设置完成: saved");
@@ -823,7 +1083,7 @@ async function readJsonRequest(req, maxBytes) {
 }
 
 export function buildSelectedSearchSources({
-  batch = false,
+  batch = false, automatic = false, resumeAv = false, resumeYify = false,
   source,
   queryVariants,
   catalogVariants = [],
@@ -893,7 +1153,9 @@ export function buildSelectedSearchSources({
     {
       key: "yify",
       name: "YIFY Subtitles",
-      search: (sourceLimit) => searchWithQueryVariants(queryVariants, sourceLimit, (variant) => searchYify(variant, language, sourceLimit)),
+      timeoutMs: resumeYify ? 310000 : undefined,
+      search: (sourceLimit) => searchWithQueryVariants(filterLatinQueryVariants(queryVariants), sourceLimit,
+        (variant) => searchYify(variant, language, sourceLimit, resumeYify)),
     },
     {
       key: "subf2m",
@@ -905,27 +1167,32 @@ export function buildSelectedSearchSources({
       key: "moviesubtitles",
       skipReason: !movieSubtitlesLanguageCodes[language] && "仅支持英文",
       name: "MovieSubtitles",
+      timeoutMs: source === "all" ? 11000 : 24000,
       search: (sourceLimit) => searchWithQueryVariants(queryVariants, sourceLimit, (variant) => searchMovieSubtitles(variant, language, sourceLimit)),
     },
     {
       key: "tvsubtitles",
       name: "TVSubtitles",
-      search: (sourceLimit) => searchWithQueryVariants(queryVariants, sourceLimit, (variant) => searchTvSubtitles(variant, language, sourceLimit)),
+      // 首次握手 20 秒、建连失败后最多再等 15 秒，单独搜索还需为季页留时间。
+      timeoutMs: source === "all" ? 11500 : 45000,
+      search: (sourceLimit) => searchWithQueryVariants(filterLatinQueryVariants(queryVariants), sourceLimit,
+        (variant) => searchTvSubtitles(variant, language, sourceLimit)),
     },
     {
       key: "addic7ed",
-      skipReason: language !== "en" && "仅支持英文",
+      skipReason: !addicLanguages.has(language) && "不支持此语言",
       name: "Addic7ed",
-      timeoutMs: ADDIC7ED_TIMEOUT_MS,
+      timeoutMs: 145000,
       search: (sourceLimit) =>
         searchWithQueryVariants(filterLatinQueryVariants(queryVariants), sourceLimit, (variant) => searchAddic7ed(variant, language, sourceLimit)),
     },
     {
       key: "avsubtitles",
-      skipReason: !catalogIdentity && "需要番号",
+      quotaSkip: Boolean(automatic && catalogIdentity),
+      skipReason: !catalogIdentity ? "需要番号" : automatic && "自动保存跳过限额来源，可手动验证",
       name: "AVSubtitles",
-      timeoutMs: 16000,
-      search: (sourceLimit) => catalogIdentity ? searchAvSubtitles(catalogIdentity.canonicalCode, language, sourceLimit) : [],
+      timeoutMs: source === "avsubtitles" && accounts?.readPage && (resumeAv || !batch) ? 310000 : 16000,
+      search: (sourceLimit) => catalogIdentity ? searchAvSubtitles(catalogIdentity.canonicalCode, language, sourceLimit, resumeAv || (!batch && source === "avsubtitles")) : [],
     },
     {
       key: "aiyi",
@@ -1172,7 +1439,7 @@ function buildSourceStats(selectedSources, settled, filteredBuckets, queryVarian
   const stats = selectedSources.map((sourceItem, index) => {
     if (sourceItem.skipReason) {
       return { source: sourceItem.key, sourceLabel: sourceItem.name, status: "skipped", statusLabel: "未启用",
-        message: sourceItem.skipReason, count: 0, matchedCount: 0, durationMs: 0, duration: "-" };
+        message: sourceItem.skipReason, quotaSkip: sourceItem.quotaSkip || undefined, count: 0, matchedCount: 0, durationMs: 0, duration: "-" };
     }
     const item = settled[index];
     if (item?.status === "fulfilled") {
@@ -1186,6 +1453,7 @@ function buildSourceStats(selectedSources, settled, filteredBuckets, queryVarian
       const catalogMismatchCount = Number(filterState.catalogMismatchCount || 0);
       const catalogUnknownCount = Number(filterState.catalogUnknownCount || 0);
       const messageParts = [];
+      if (sourceItem.key === "assrt" && sourceAccess.getStore() && accounts.notice) messageParts.push(accounts.notice + "，已切换网页");
       if (catalogMismatchCount) messageParts.push(`淘汰 ${catalogMismatchCount} 条番号不一致`);
       if (catalogUnknownCount) messageParts.push(`淘汰 ${catalogUnknownCount} 条未识别番号`);
       return {
@@ -1216,6 +1484,8 @@ function buildSourceStats(selectedSources, settled, filteredBuckets, queryVarian
       durationMs,
       duration: formatSourceStatDuration(durationMs),
       message,
+      verifyAv: sourceItem.key === "avsubtitles" && item?.reason?.stage === "verification" || undefined,
+      verifyYify: sourceItem.key === "yify" && accounts.yifyBrowser && item?.reason?.stage === "verification" || undefined,
     };
   });
 
@@ -1373,7 +1643,11 @@ export function mergeSearchResultBuckets(buckets, limit, options = {}) {
 }
 
 function getSearchResultKey(result) {
-  // 6.3 生成搜索结果去重键
+  if (result.source === "addic7ed" && result.downloadUrl) return "addic7ed|" + result.downloadUrl;
+  // AVSubtitles 同一影片的不同字幕共用片名，按语言和站内条目号去重。
+  if (result.source === "avsubtitles" && result.detailUrl) {
+    return result.source + "|" + result.detailUrl.split("/subtitles/").pop();
+  }
   return [
     result.source,
     normalizeComparableText(result.title || result.fileName || ""),
@@ -1731,12 +2005,42 @@ async function handlePreview(url, res) {
   }
   const result = { ...cachedResult };
 
+  if (result.source === "yify" && accounts.yifyBrowser && sourceAccess.getStore() &&
+      !url.searchParams.has("cacheOnly") && (result.yifyPage || url.searchParams.get("resumeYify") === "1")) {
+    result.openYify = true;
+  }
+  if (url.searchParams.get("sample") === "1" && result.source === "avsubtitles") {
+    try {
+      if (accounts.readPage && sourceAccess.getStore()) {
+        accounts.restore();
+        const page = await accounts.openPage(result.detailUrl, undefined, false, "auto", remoteReads.getStore());
+        if (accounts.av.expired) throw new SubtitleReadError("登录已过期，请重新登录", { stage: "login" });
+        return sendJson(res, 200, { sample: page.sample || "" });
+      }
+      const html = await readAvPage(result.detailUrl, AV_SUBTITLES_BASE_URL);
+      const block = matchFirst(html, /<div[^>]+id=["']subtitles_content_preview["'][^>]*>([\s\S]*?)<\/div>/i);
+      const sample = htmlDecode(stripTags(block.replace(/<br\s*\/?>/gi, "\n"))).trim().slice(0, 4000);
+      return sendJson(res, 200, { sample });
+    } catch (error) { return sendJson(res, 422, subtitleFailure(error)); }
+  }
+
+  // 只允许应用内明确确认的单条预览进入原站窗口，保存和自动任务不能触发。
+  if (result.source === "avsubtitles" && sourceAccess.getStore() && accounts.readPage &&
+      (accounts.browserSession || url.searchParams.get("resumeAv") === "1")) result.browserDownload = true;
+  if (result.source === "subhd" && sourceAccess.getStore() && accounts.readPage &&
+      url.searchParams.get("resumeSubHd") === "1" && url.searchParams.get("cacheOnly") !== "1") {
+    result.resumeSubHd = true;
+  }
   // 4.2 拉取、校验并按需转换字幕
   let validated;
   try {
-    validated = await getValidatedSubtitlePayload(result, language, conversion);
+    validated = await getValidatedSubtitlePayload(result, language, conversion, {
+      offset: url.searchParams.get("offset"),
+      retryQuota: url.searchParams.get("retryQuota") === "1",
+      cacheOnly: url.searchParams.get("cacheOnly") === "1",
+    });
   } catch (error) {
-    sendJson(res, 422, { excluded: error instanceof SubtitleExcludedError, tooSmall: error instanceof SubtitleTooSmallError, manualVerification: error.stage === "subhd-verification" || undefined, invalidContent: error.invalidContent === true, error: "字幕校验失败", detail: String(error?.message || error) });
+    sendJson(res, 422, subtitleFailure(error));
     logger.info("预览字幕完成: 校验失败", error.message);
     return;
   }
@@ -1750,11 +2054,20 @@ async function handlePreview(url, res) {
     size: validated.payload.buffer.length,
     encoding: validated.decoded.encoding,
     text: validated.decoded.text,
+    ...(url.searchParams.get("batch") === "1" && {
+      contentHash: subtitleContentHash(validated.decoded.text),
+      batchIssue: incompleteSubtitleReason(validated.validation, clamp(Number(url.searchParams.get("videoDurationMs") || 0), 0, 86400000)),
+    }),
     validation: validated.validation,
     saveRestriction: validated.saveRestriction,
     conversion: conversion || "original",
   });
   logger.info(`预览字幕完成: ${validated.payload.fileName}`);
+}
+
+function subtitleContentHash(text) {
+  const content = text.replace(/\r\n?/g, "\n").replace(/[\t ]+$/gm, "").trim();
+  return createHash("sha256").update(content).digest("hex");
 }
 
 async function handleValidate(url, res) {
@@ -1781,16 +2094,22 @@ async function handleValidate(url, res) {
   // 4.5.2 拉取并校验实际字幕
   try {
     const conversion = normalizeConversionTarget(url.searchParams.get("convert"));
+    // 即使旧客户端逐条校验，也不得为限额来源启动新下载。
+    if ((cachedResult.yifyPage || cachedResult.source === "addic7ed") && !hasSubtitleRead(cachedResult, language)) {
+      return sendJson(res, 200, { valid: false, deferred: true });
+    }
+    if (cachedResult.source === "avsubtitles" && !hasSubtitleRead(cachedResult, language)) {
+      return sendJson(res, 200, { valid: false, ...avAvailability(cachedResult, language) });
+    }
     const { payload, validation, decoded, saveRestriction, sourceEncoding = decoded.encoding,
       sourceValidation = validation } = await getValidatedSubtitlePayload({ ...cachedResult }, language, conversion);
     const videoDurationMs = clamp(Number(url.searchParams.get("videoDurationMs") || cachedResult.videoDurationMs || 0), 0, 24 * 60 * 60 * 1000);
-    const content = decoded.text.replace(/\r\n?/g, "\n").replace(/[\t ]+$/gm, "").trim();
     sendJson(res, 200, {
       valid: true,
       fileName: payload.fileName,
       size: payload.buffer.length,
       encoding: sourceEncoding,
-      contentHash: createHash("sha256").update(content).digest("hex"),
+      contentHash: subtitleContentHash(decoded.text),
       recommendationRank: sourceValidation.recommendationRank,
       descriptionCount: sourceValidation.descriptionCount,
       openingDescriptionCount: sourceValidation.openingDescriptionCount,
@@ -1800,7 +2119,7 @@ async function handleValidate(url, res) {
     });
     logger.info("校验字幕候选完成: valid");
   } catch (error) {
-    sendJson(res, 422, { valid: false, excluded: error instanceof SubtitleExcludedError, tooSmall: error instanceof SubtitleTooSmallError, manualVerification: error.stage === "subhd-verification" || undefined, invalidContent: error.invalidContent === true, error: "字幕校验失败", detail: String(error?.message || error) });
+    sendJson(res, 422, subtitleFailure(error));
     logger.info("校验字幕候选完成: invalid", error.message);
   }
 }
@@ -1831,9 +2150,9 @@ async function handleDownload(url, res) {
   // 5.2 校验并返回文件字节
   let validated;
   try {
-    validated = await getValidatedSubtitlePayload(result, language, conversion, { forSave: true });
+    validated = await getValidatedSubtitlePayload(result, language, conversion, { forSave: true, offset: url.searchParams.get("offset") });
   } catch (error) {
-    sendJson(res, 422, { error: "字幕校验失败", detail: String(error?.message || error) });
+    sendJson(res, 422, subtitleFailure(error));
     logger.info("下载字幕完成: 校验失败", error.message);
     return;
   }
@@ -1848,7 +2167,112 @@ async function handleDownload(url, res) {
   logger.info(`下载字幕完成: ${payload.fileName}`);
 }
 
-async function getValidatedSubtitlePayload(result, language, conversion, { forSave = false } = {}) {
+function hasSubtitleRead(result, language) {
+  const key = `${result.id}|${language}`;
+  return pendingSubtitleReads.has(key) || SUBTITLE_PAYLOAD_CACHE.get(key)?.expiresAt > Date.now();
+}
+
+function avAvailability(result, language) {
+  const deferred = !hasSubtitleRead(result, language);
+  const page = new URL(result.detailUrl);
+  return {
+    deferred, quotaLimited: deferred && accounts.av.limited,
+    avPage: page.origin === AV_SUBTITLES_BASE_URL ? page.origin + page.pathname : undefined,
+  };
+}
+
+// 共享原文读取，最后一个使用方退出时才取消底层请求。转换与保存限制仍按各请求执行。
+async function sharedSubtitleRead(key, load) {
+  const caller = remoteReads.getStore();
+  if (caller?.closed) throw new Error("读取已取消");
+  let entry = pendingSubtitleReads.get(key);
+  if (!entry) {
+    const scope = { closed: false, stops: new Set() };
+    entry = { scope, users: 0 };
+    pendingSubtitleReads.set(key, entry);
+    entry.promise = remoteReads.run(scope, load).finally(() => {
+      if (pendingSubtitleReads.get(key) === entry) pendingSubtitleReads.delete(key);
+    });
+  }
+  entry.users++;
+  function release() {
+    caller?.stops.delete(release);
+    if (--entry.users || pendingSubtitleReads.get(key) !== entry) return;
+    pendingSubtitleReads.delete(key);
+    entry.scope.closed = true;
+    for (const stop of entry.scope.stops) stop();
+  }
+  caller?.stops.add(release);
+  try {
+    return await entry.promise;
+  } finally {
+    if (!caller || caller.stops.has(release)) release();
+  }
+}
+
+async function readLibrarySubtitle(result) {
+  const scope = remoteReads.getStore();
+  const controller = directoryController();
+  const stop = () => controller.abort();
+  scope?.stops.add(stop);
+  try {
+    return await cloudLibrary.read(result, controller.signal);
+  } finally {
+    scope?.stops.delete(stop);
+  }
+}
+
+async function readOriginalSubtitle(result, language, cacheKey, retryQuota) {
+  const session = accounts.av;
+  const addicSession = accounts.addic;
+  const payload = result.source === "local" ? await library.read(result) :
+    result.source === "drive115" ? await readLibrarySubtitle(result) : await fetchSubtitleBytes(result, language);
+  if (result.source === "addic7ed" && addicSession !== accounts.addic) throw new SubtitleReadError("账号已更换", { stage: "restricted" });
+  if (result.source === "avsubtitles" && session !== accounts.av) throw new SubtitleReadError("账号已更换", { stage: "restricted" });
+  const decoded = decodeSubtitle(payload.buffer, payload.contentType, language);
+  if (markupFormat(decoded.text)) {
+    decoded.text = markupToSrt(decoded.text, language);
+    payload.fileName = path.parse(payload.fileName).name + ".srt";
+    payload.contentType = getSubtitleContentType(payload.fileName);
+  }
+  const { dialogueText, ...validation } = validateSubtitleText(decoded.text, {
+    fileName: payload.fileName,
+    contentType: payload.contentType,
+    language,
+    includeDialogue: true,
+  });
+  if (!validation.valid) {
+    // 站点的日限额通知也是 HTTP 200。先排除有效字幕，再检查提示，避免将对白当成限额。
+    const webpage = validation.reason === "html";
+    if (webpage || result.source === "avsubtitles") checkDownloadPage(decoded.text, result.source);
+    throw new SubtitleReadError(validation.message || "字幕结构无效", {
+      stage: webpage ? "webpage" : "content-validation",
+      httpStatus: payload.httpStatus,
+      responseType: payload.responseType || payload.contentType,
+      invalidContent: !webpage,
+    });
+  }
+  const normalizedPayload = normalizeSubtitlePayload(payload, decoded);
+  if (remoteReads.getStore()?.closed) throw new Error("读取已取消");
+  if (result.source === "avsubtitles" && retryQuota) accounts.av.limited = false;
+  const original = { payload: normalizedPayload, decoded, validation, dialogueText, expiresAt: Date.now() + SUBTITLE_PAYLOAD_CACHE_TTL_MS };
+  if (result.source === "local") return original;
+  SUBTITLE_PAYLOAD_CACHE.delete(cacheKey);
+  SUBTITLE_PAYLOAD_CACHE.set(cacheKey, original);
+  pruneSubtitlePayloadCache();
+  return original;
+}
+
+async function getValidatedSubtitlePayload(result, language, conversion, options = {}) {
+  const value = await validatePayload(result, language, conversion, options);
+  if (!["local", "drive115"].includes(result.source) || !Number(options.offset)) return value;
+  const text = shiftLocalSubtitle(value.decoded.text, Number(options.offset));
+  const buffer = Buffer.from(text);
+  assertMinimumSubtitleSize(buffer.length);
+  return { ...value, decoded: { text, encoding: "utf-8" }, payload: { ...value.payload, buffer } };
+}
+
+async function validatePayload(result, language, conversion, { forSave = false, retryQuota = false, cacheOnly = false } = {}) {
   /*
    * ================================================================================
    * 步骤5.5：读取有效字幕内容
@@ -1862,47 +2286,31 @@ async function getValidatedSubtitlePayload(result, language, conversion, { forSa
   const metadataMatch = findSubtitleKeyword(keywords, repairMojibakeText(result.title), result.fileName);
   if (metadataMatch) throw new SubtitleExcludedError(metadataMatch);
 
+  if (result.source === "avsubtitles" && sourceAccess.getStore()) accounts.restore();
   // 5.5.1 读取或创建原字幕缓存
+  if (result.source === "avsubtitles" && (accounts.av.cookie || accounts.av.guestCookie) && !sourceAccess.getStore() && !hasSubtitleRead(result, language)) {
+    throw new SubtitleReadError("请在应用内手动验证字幕", { stage: "deferred" });
+  }
   const cacheKey = `${result.id}|${language}`;
   pruneSubtitlePayloadCache();
-  let original = SUBTITLE_PAYLOAD_CACHE.get(cacheKey);
+  if (result.source === "drive115") cloudLibrary.assertResult(result);
+  let original = result.source === "local" ? null : SUBTITLE_PAYLOAD_CACHE.get(cacheKey);
   if (!original || original.expiresAt <= Date.now()) {
-    const payload = await fetchSubtitleBytes(result, language).catch((error) => {
-      logSubtitleReadFailure(result, error);
-      throw error;
-    });
-    const decoded = decodeSubtitle(payload.buffer, payload.contentType, language);
-    if (markupFormat(decoded.text)) {
-      decoded.text = markupToSrt(decoded.text, language);
-      payload.fileName = path.parse(payload.fileName).name + ".srt";
-      payload.contentType = getSubtitleContentType(payload.fileName);
+    if ((result.source === "avsubtitles" || result.source === "subhd" || result.yifyPage || result.source === "addic7ed" || result.assrtToken) && !pendingSubtitleReads.has(cacheKey)) {
+      if (result.source === "avsubtitles" && accounts.av.limited && !retryQuota) throw new SubtitleReadError(avQuotaMessage(), { stage: "quota" });
+      if (cacheOnly || forSave) throw new SubtitleReadError("预览缓存已过期，请手动查看", { stage: "deferred" });
     }
-    const { dialogueText, ...validation } = validateSubtitleText(decoded.text, {
-      fileName: payload.fileName,
-      contentType: payload.contentType,
-      language,
-      includeDialogue: true,
-    });
-    if (!validation.valid) {
-      const error = new SubtitleReadError(validation.message || "字幕结构无效", {
-        stage: validation.reason === "html" ? "file-download" : "content-validation",
-        httpStatus: payload.httpStatus,
-        responseType: payload.responseType || payload.contentType,
-        invalidContent: true,
-      });
-      logSubtitleReadFailure(result, error);
-      throw error;
-    }
-    const normalizedPayload = normalizeSubtitlePayload(payload, decoded);
-    original = { payload: normalizedPayload, decoded, validation, dialogueText, expiresAt: Date.now() + SUBTITLE_PAYLOAD_CACHE_TTL_MS };
-    SUBTITLE_PAYLOAD_CACHE.delete(cacheKey);
-    SUBTITLE_PAYLOAD_CACHE.set(cacheKey, original);
-    pruneSubtitlePayloadCache();
+    original = await sharedSubtitleRead(cacheKey, () =>
+      readOriginalSubtitle(result, language, cacheKey, retryQuota).catch(error => {
+        logSubtitleReadFailure(result, error);
+        throw error;
+      }));
   }
+  if (result.source === "drive115") cloudLibrary.assertResult(result);
   const contentMatch = findSubtitleKeyword(keywords, original.payload.fileName, original.dialogueText);
   if (contentMatch) throw new SubtitleExcludedError(contentMatch);
   const saveRestriction = subtitleSaveRestriction(original.validation, original.dialogueText);
-  if (forSave && saveRestriction) throw new Error(saveRestriction);
+  if (forSave && saveRestriction) throw new SubtitleReadError(saveRestriction, { stage: "restricted" });
 
   // 5.5.2 原文请求直接返回已校验内容
   if (!conversion) {
@@ -1921,7 +2329,7 @@ async function getValidatedSubtitlePayload(result, language, conversion, { forSa
     contentType: "text/plain; charset=utf-8",
     language: conversion,
   });
-  if (!convertedValidation.valid) throw new Error(convertedValidation.message || "转换后的字幕结构无效");
+  if (!convertedValidation.valid) throw new SubtitleReadError(convertedValidation.message || "转换后的字幕结构无效", { invalidContent: true });
   const buffer = Buffer.from(convertedText, "utf8");
   assertMinimumSubtitleSize(buffer.length);
   const converted = {
@@ -2166,7 +2574,7 @@ async function searchAssrt(query, language, token, limit) {
   logger.info("开始查询 ASSRT 字幕源...");
 
   // 6.5.1 有 Token 时优先使用官方 API
-  if (token) {
+  if (token && (token !== accounts.token || Date.now() >= accounts.retryAt)) {
     try {
       const apiResults = await searchAssrtApi(query, language, token, limit);
       if (apiResults.length) {
@@ -2175,6 +2583,7 @@ async function searchAssrt(query, language, token, limit) {
       }
       logger.info("ASSRT API 无匹配结果，切换公开网页");
     } catch (error) {
+      accounts.assrtFailure(token, error.message.startsWith("ASSRT ") ? error.message : "ASSRT API 暂不可用");
       logger.warn("ASSRT API 查询失败，切换公开网页", error.message);
     }
   }
@@ -2202,11 +2611,11 @@ async function searchAssrtApi(query, language, token, limit) {
   searchUrl.searchParams.set("cnt", String(clamp(limit, 1, 15)));
   searchUrl.searchParams.set("pos", "0");
   searchUrl.searchParams.set("token", token);
-  const response = await fetchWithTimeout(searchUrl.href, { headers: browserHeaders, timeoutMs: 4000 });
-  const json = await response.json();
-  if (json?.status && Number(json.status) !== 0) {
-    throw new Error(`ASSRT API: ${String(json.errmsg || json.status)}`);
-  }
+  const response = await fetchWithTimeout(searchUrl.href, { headers: browserHeaders, timeoutMs: 4000, allowErrorStatus: true, redirect: "manual" });
+  const json = await response.json().catch(() => null);
+  const issue = assrtIssue(json, response.status);
+  if (issue) throw new Error(issue);
+  if (token === accounts.token) accounts.notice = "";
   const items = Array.isArray(json?.sub?.subs) ? json.sub.subs : [];
 
   // 6.5.3.2 转换搜索结果并保留字幕 ID
@@ -2533,7 +2942,19 @@ function parseSubtitleCatRow(row, language) {
   };
 }
 
-async function searchYify(query, language, limit) {
+async function readYifyPage(url) {
+  if (!sourceAccess.getStore() || !accounts.yifyBrowser || !accounts.readPage) throw new Error("请在应用内打开 YIFY");
+  try {
+    const page = await accounts.readPage(url, "", "", "yify", remoteReads.getStore());
+    if (page.failure) throw new SubtitleReadError(page.failure, { stage: "no-link" });
+    return page;
+  } catch (error) {
+    if (error instanceof SubtitleReadError) throw error;
+    throw new SubtitleReadError(error.message || "YIFY 验证未完成", { stage: "verification" });
+  }
+}
+
+async function searchYify(query, language, limit, browser = false) {
   /*
    * ================================================================================
    * 步骤8：查询 YIFY Subtitles
@@ -2545,7 +2966,8 @@ async function searchYify(query, language, limit) {
   logger.info("开始查询 YIFY Subtitles...");
 
   // 8.1 获取候选影片
-  const movies = await searchYifyMovies(query);
+  if (!browser && accounts?.yifyChallenge) throw new SubtitleReadError("YIFY 需要网站验证", { stage: "verification" });
+  const movies = await searchYifyMovies(query, browser);
   const languageAliases = yifyLanguageAliases[language] || [];
   if (!languageAliases.length || !movies.length) {
     logger.info("查询 YIFY Subtitles 完成: 0 条");
@@ -2556,10 +2978,8 @@ async function searchYify(query, language, limit) {
   const rows = [];
   for (const movie of movies.slice(0, 3)) {
     const movieUrl = new URL(`/movie-imdb/${movie.imdb}`, YIFY_BASE_URL).href;
-    const response = await fetchWithTimeout(movieUrl, {
-      headers: { ...browserHeaders, referer: YIFY_BASE_URL },
-    });
-    const html = await response.text();
+    const html = browser ? (await readYifyPage(movieUrl)).html
+      : await fetchWithTimeout(movieUrl, { headers: { ...browserHeaders, referer: YIFY_BASE_URL } }).then(r => r.text());
     rows.push(...parseYifyRows(html, movie, languageAliases));
     if (rows.length >= limit) break;
   }
@@ -2568,24 +2988,24 @@ async function searchYify(query, language, limit) {
   const results = rows
     .sort((left, right) => Number(right.score || 0) - Number(left.score || 0))
     .slice(0, limit);
+  if (browser) for (const result of results) result.yifyPage = true;
   logger.info(`查询 YIFY Subtitles 完成: ${results.length} 条`);
   return results;
 }
 
-async function searchYifyMovies(query) {
+async function searchYifyMovies(query, browser) {
   // 8.4 查询 YIFY 影片联想接口
   const imdbFromQuery = matchFirst(query, /(tt\d{5,12})/i);
   if (imdbFromQuery) return [{ movie: query, imdb: imdbFromQuery }];
 
   const searchUrl = new URL("/ajax/search/", YIFY_BASE_URL);
   searchUrl.searchParams.set("mov", query);
-  const response = await fetchWithTimeout(searchUrl.href, {
+  const json = browser ? (await readYifyPage(searchUrl.href)).movies : await fetchWithTimeout(searchUrl.href, {
     headers: { ...browserHeaders, accept: "application/json,text/plain,*/*" },
-  });
-  const json = await response.json();
+  }).then(r => r.json());
   return Array.isArray(json)
     ? json
-        .filter((item) => item?.imdb)
+        .filter((item) => /^tt\d{5,12}$/.test(item?.imdb))
         .map((item) => ({ movie: String(item.movie || query), imdb: String(item.imdb) }))
     : [];
 }
@@ -2609,6 +3029,7 @@ function parseYifyRow(row, movie, languageAliases) {
   if (!linkMatch) return null;
 
   const detailUrl = new URL(htmlDecode(linkMatch[1]), YIFY_BASE_URL).href;
+  if (!detailUrl.startsWith(YIFY_BASE_URL + "/subtitles/")) return null;
   const release = htmlDecode(stripTags(linkMatch[2]))
     .trim()
     .replace(/^subtitle\s+/i, "")
@@ -2839,14 +3260,19 @@ async function searchTvSubtitles(query, language, limit) {
   }
 
   // 11.2 请求剧集搜索页
+  const title = stripEpisodeTokens(query).replace(/^[.\s_-]+|[.\s_-]+$/g, "");
+  if (!title) return [];
   const response = await fetchWithTimeout(new URL("/search2.php", TV_SUBTITLES_BASE_URL).href, {
     method: "POST",
     headers: { ...browserHeaders, "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ qs: query }).toString(),
-    timeoutMs: SOURCE_SEARCH_TIMEOUT_MS,
+    body: new URLSearchParams({ qs: title }).toString(),
+    timeoutMs: 20000,
   });
   const html = await response.text();
-  const shows = parseTvSubtitlesShows(html).slice(0, 3);
+  const found = parseTvSubtitlesShows(html);
+  // 精确命中剧名后不要再抓同名衍生剧，否则慢请求会拖丢已经拿到的剧集。
+  const exact = found.filter(show => normalizeComparableText(show.title.replace(/\s*\(\d{4}[^)]*\)$/, "")) === normalizeComparableText(title));
+  const shows = (exact.length ? exact : found).slice(0, 3);
   const episode = parseEpisodeQuery(query);
 
   // 11.3 进入季页解析字幕条目
@@ -2861,7 +3287,7 @@ async function searchTvSubtitles(query, language, limit) {
       ? [buildTvSubtitlesSeasonUrl(show.detailUrl, episode.season)]
       : collectTvSubtitlesSeasonUrls(firstPageHtml, firstPageResponse.url || firstPageUrl);
     for (const seasonUrl of seasonUrls.slice(0, MAX_TV_SEASON_PAGES)) {
-      const pageHtml = seasonUrl === (firstPageResponse.url || firstPageUrl)
+      const pageHtml = seasonUrl === firstPageUrl || seasonUrl === (firstPageResponse.url || firstPageUrl)
         ? firstPageHtml
         : await fetchTvSubtitlesSeasonHtml(seasonUrl);
       results.push(...parseTvSubtitlesRows(pageHtml, show, languageCode, episode));
@@ -2994,15 +3420,15 @@ async function searchAddic7ed(query, language, limit) {
    */
   logger.info("开始查询 Addic7ed 字幕源...");
 
-  // 12.1 Addic7ed 只作为英文字幕源
-  if (language !== "en") {
+  // 只请求当前界面允许的语言
+  if (!addicLanguages.has(language)) {
     logger.info("查询 Addic7ed 字幕源完成: 语言不支持");
     return [];
   }
 
   // 12.2 查找剧集页面
   const episode = parseEpisodeQuery(query);
-  const show = await fetchAddic7edShow(query);
+  const show = await fetchAddic7edShow(query, episode.season);
   if (!show?.id) {
     logger.info("查询 Addic7ed 字幕源完成: 未找到剧集");
     return [];
@@ -3013,7 +3439,7 @@ async function searchAddic7ed(query, language, limit) {
   const results = [];
   for (const season of seasons) {
     const seasonHtml = await fetchAddic7edSeasonHtml(show.id, season, show.pageUrl);
-    results.push(...parseAddic7edRows(seasonHtml, show, season, episode));
+    results.push(...parseAddic7edRows(seasonHtml, show, season, episode, language));
     if (results.length >= limit) break;
   }
 
@@ -3021,7 +3447,33 @@ async function searchAddic7ed(query, language, limit) {
   return results.slice(0, limit);
 }
 
-async function fetchAddic7edShow(query) {
+const addicPages = new Map();
+async function addicPage(url, referer, season = false, showOnly = false) {
+  const cookie = sourceAccess.getStore() && accounts.addic;
+  const key = (cookie ? "user:" : "guest:") + showOnly + url;
+  const cached = addicPages.get(key);
+  if (cached && cached.until > Date.now()) return cached;
+  const response = await fetchWithTimeout(url, {
+    headers: { ...browserHeaders, referer, ...(cookie && { cookie }), ...(season && { "x-requested-with": "XMLHttpRequest" }) },
+    timeoutMs: ADDIC7ED_TIMEOUT_MS, showOnly,
+  });
+  const html = await response.text();
+  if (/name=["']loginform["']|action=["']dologin.php["']/i.test(html)) {
+    if (cookie) accounts.addicExpired = true;
+    throw new Error("请在设置中登录 Addic7ed");
+  }
+  if (cookie && accounts.addic === cookie && /href=["']\/?login\.php["']/i.test(html)) accounts.addicExpired = true;
+  if (requiresSiteVerification(html)) throw new Error("Addic7ed 需要网站验证，请在设置中登录");
+  if (season && !/<(?:tr|table|form)\b/i.test(html) && !/no (?:subtitles|episodes)/i.test(html)) {
+    throw new Error("Addic7ed 没有返回有效的季页");
+  }
+  const page = { html, url: response.url, until: Date.now() + 180000 };
+  if (addicPages.size >= 16) addicPages.delete(addicPages.keys().next().value);
+  if (!cookie || accounts.addic === cookie) addicPages.set(key, page);
+  return page;
+}
+
+async function fetchAddic7edShow(query, season) {
   /*
    * ================================================================================
    * 步骤13：查找 Addic7ed 剧集
@@ -3034,16 +3486,16 @@ async function fetchAddic7edShow(query) {
 
   // 13.1 请求搜索页
   const searchUrl = `${ADDIC7ED_BASE_URL}/search.php?search=${encodeURIComponent(stripEpisodeTokens(query).trim() || query)}&Submit=Search`;
-  const response = await fetchWithTimeout(searchUrl, {
-    headers: { ...browserHeaders, referer: ADDIC7ED_BASE_URL },
-    timeoutMs: ADDIC7ED_TIMEOUT_MS,
-  });
-  const html = await response.text();
+  const response = await addicPage(searchUrl, ADDIC7ED_BASE_URL, false, Boolean(season));
+  const html = response.html;
+  const wanted = stripEpisodeTokens(query).trim().toLowerCase();
+  const exact = [...html.matchAll(/<a\b[^>]*href=["']\/?show\/(\d+)["'][^>]*>([\s\S]*?)<\/a>/gi)]
+    .find(m => htmlDecode(stripTags(m[2])).trim().toLowerCase() === wanted);
 
   // 13.2 提取剧集 ID 和标题
   const id =
-    matchFirst(response.url, /\/show\/(\d+)/i) ||
-    matchFirst(html, /\/show\/(\d+)/i) ||
+    matchFirst(response.url || "", /\/show\/(\d+)/i) ||
+    exact?.[1] ||
     matchFirst(html, /loadShow\((\d+),\s*\d+/i);
   if (!id) {
     logger.info("查找 Addic7ed 剧集完成: empty");
@@ -3082,17 +3534,13 @@ async function fetchAddic7edSeasonHtml(showId, season, referer) {
 
   // 14.1 请求 Ajax 接口
   const url = `${ADDIC7ED_BASE_URL}/ajax_loadShow.php?show=${encodeURIComponent(showId)}&season=${encodeURIComponent(season)}&langs=&hd=0&hi=0`;
-  const response = await fetchWithTimeout(url, {
-    headers: { ...browserHeaders, referer: referer || ADDIC7ED_BASE_URL, "x-requested-with": "XMLHttpRequest" },
-    timeoutMs: ADDIC7ED_TIMEOUT_MS,
-  });
-  const html = await response.text();
+  const { html } = await addicPage(url, referer || ADDIC7ED_BASE_URL, true);
 
   logger.info("请求 Addic7ed 季页完成", showId, season);
   return html;
 }
 
-function parseAddic7edRows(html, show, season, requestedEpisode) {
+function parseAddic7edRows(html, show, season, requestedEpisode, lang) {
   /*
    * ================================================================================
    * 步骤15：解析 Addic7ed 字幕行
@@ -3114,9 +3562,10 @@ function parseAddic7edRows(html, show, season, requestedEpisode) {
     const episodeNumber = Number(htmlDecode(stripTags(cells[1])).trim());
     if (requestedEpisode?.episode && episodeNumber !== requestedEpisode.episode) continue;
     const language = htmlDecode(stripTags(cells[3])).replace(/\s+/g, " ").trim();
-    if (language !== "English") continue;
+    if (Number(stripTags(cells[0]).trim()) !== season || !Number.isInteger(episodeNumber)) continue;
+    if (language !== addicLanguages.get(lang)) continue;
     const href = matchFirst(cells[9], /href=["']([^"']+)["']/i);
-    if (!href) continue;
+    if (!/^\/(?:updated|original)\/\d+\/\d+\/\d+$/i.test(href)) continue;
 
     const title = htmlDecode(stripTags(cells[2])).replace(/\s+/g, " ").trim();
     const version = htmlDecode(stripTags(cells[4])).replace(/\s+/g, " ").trim();
@@ -3144,7 +3593,35 @@ function parseAddic7edRows(html, show, season, requestedEpisode) {
   return results;
 }
 
-async function searchAvSubtitles(query, language, limit) {
+async function readAvPage(url, referer, interactive = false) {
+  if (new URL(url).origin !== AV_SUBTITLES_BASE_URL) throw new Error("原站地址不匹配");
+  const session = accounts.av;
+  if ((interactive || accounts.browserSession) && accounts.readPage && sourceAccess.getStore()) {
+    if (remoteReads.getStore()?.closed) throw new Error("读取已取消");
+    const page = await accounts.openPage(url, undefined, false, interactive ? "auto" : "quiet", remoteReads.getStore());
+    if (session.expired) throw new SubtitleReadError("登录已过期，请重新登录", { stage: "login" });
+    // 沿用同一套番号和语言匹配。仅接受原站公开的影片与字幕链接。
+    const escape = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+    return page.links.map(([path, label]) => `<a href="${escape(path)}">${escape(label)}</a>`).join("");
+  }
+  const signed = sourceAccess.getStore() && !session.expired && session.cookie;
+  const cookie = signed || (sourceAccess.getStore() && session.guestCookie);
+  const response = await fetchWithTimeout(url, { headers: { ...browserHeaders, referer, ...(cookie && { cookie }) }, redirect: "manual", allowErrorStatus: true });
+  const html = await response.text();
+  if (response.headers.get("cf-mitigated") === "challenge" || requiresSiteVerification(html)) {
+    if (sourceAccess.getStore()) session.challengeUrl = url;
+    throw new SubtitleReadError("需要在原站完成验证", { stage: "verification" });
+  }
+  if (!response.ok) throw new SubtitleReadError("HTTP " + response.status, { httpStatus: response.status });
+  if (signed && loggedIn(html)) session.verified = true;
+  if (signed && session === accounts.av && !loggedIn(html) && /href=["']\/login\.php/i.test(html)) {
+    session.expired = true;
+    throw new SubtitleReadError("登录已过期，请在设置中重新登录", { stage: "login" });
+  }
+  return html;
+}
+
+async function searchAvSubtitles(query, language, limit, interactive) {
   /*
    * ================================================================================
    * 步骤16：查询 AVSubtitles 字幕源
@@ -3173,10 +3650,7 @@ async function searchAvSubtitles(query, language, limit) {
   let lastSearchUrl = `${AV_SUBTITLES_BASE_URL}/search`;
   for (const searchTerm of searchTerms) {
     const searchUrl = `${AV_SUBTITLES_BASE_URL}/search_results.php?search=${encodeURIComponent(searchTerm)}&category=jav&language=${encodeURIComponent(languageCode)}`;
-    const response = await fetchWithTimeout(searchUrl, {
-      headers: { ...browserHeaders, referer: `${AV_SUBTITLES_BASE_URL}/search` },
-    });
-    const html = await response.text();
+    const html = await readAvPage(searchUrl, AV_SUBTITLES_BASE_URL + "/search", interactive);
     const movies = parseAvSubtitlesSearchResults(html, catalogIdentity, limit);
     for (const movie of movies) {
       if (!movieMap.has(movie.detailUrl)) {
@@ -3191,10 +3665,7 @@ async function searchAvSubtitles(query, language, limit) {
   // 16.3 拉取详情页并解析字幕入口
   const results = [];
   for (const movie of movies.slice(0, 6)) {
-    const detailResponse = await fetchWithTimeout(movie.detailUrl, {
-      headers: { ...browserHeaders, referer: lastSearchUrl },
-    });
-    const detailHtml = await detailResponse.text();
+    const detailHtml = await readAvPage(movie.detailUrl, lastSearchUrl, interactive);
     results.push(...parseAvSubtitlesDetail(detailHtml, movie, languageCode));
     if (results.length >= limit) break;
   }
@@ -3272,7 +3743,7 @@ function parseAvSubtitlesDetail(html, movie, languageCode) {
       size: "",
       duration: "",
       catalogCode: movie.catalogCode || "",
-      extra: label || "Info / Download",
+      extra: [label, "#" + detailUrl.split("/").pop()].filter(Boolean).join(" · "),
       downloadUrl: "",
       detailUrl,
     });
@@ -3511,7 +3982,7 @@ async function fetchSubtitleBytes(result, language) {
 
   // 10.1.1 SubHD 需要沿用详情页产生的会话 Cookie
   if (result.source === "subhd") {
-    const payload = await fetchSubHdPayload(result, language);
+    const payload = result.resumeSubHd ? await resumeSubHd(result, language) : await fetchSubHdPayload(result, language);
     logger.info(`拉取字幕字节完成: ${payload.fileName}`);
     return payload;
   }
@@ -3523,18 +3994,41 @@ async function fetchSubtitleBytes(result, language) {
     return payload;
   }
 
+  if (result.source === "addic7ed") {
+    if (!/^https:\/\/www\.addic7ed\.com\/(?:updated|original)\/\d+\/\d+\/\d+$/i.test(result.downloadUrl)) throw new Error("Addic7ed 下载地址无效");
+    if (accounts.addic && !sourceAccess.getStore()) throw new Error("请在客户端预览 Addic7ed");
+  }
+  if (result.openYify) {
+    const file = await readYifyPage(result.detailUrl);
+    if (!file.base64 || file.base64.length > 5600000) throw new Error("YIFY 未返回有效压缩包");
+    const buffer = Buffer.from(file.base64, "base64");
+    if (buffer.length < 4 || buffer.readUInt32LE(0) !== 0x04034b50) throw new Error("YIFY 下载内容不是 ZIP 字幕");
+    return extractSubtitlePayload(buffer, "application/zip", "yify.zip", language, {
+      query: result.searchQuery, releaseName: result.title, requestedEpisode: result.requestedEpisode,
+    });
+  }
   const downloadUrl = await resolveDownloadUrl(result, language);
   if (!downloadUrl) {
-    throw new Error("没有找到可下载的字幕地址");
+    throw new SubtitleReadError("没有找到可下载的字幕地址", { stage: "no-link" });
   }
 
   // 10.3 请求字幕文件
   const response = await fetchWithTimeout(downloadUrl, {
-    headers: { ...browserHeaders, referer: result.detailUrl || "https://subtitlecat.com/" },
+    headers: { ...browserHeaders, referer: result.detailUrl || "https://subtitlecat.com/",
+      ...(result.source === "addic7ed" && sourceAccess.getStore() && accounts.addic && { cookie: accounts.addic }) },
+    ...(result.source === "addic7ed" && { timeoutMs: ADDIC7ED_TIMEOUT_MS }),
   });
   const arrayBuffer = await response.arrayBuffer();
   const buffer = Buffer.from(arrayBuffer);
   const contentType = response.headers.get("content-type") || "text/plain; charset=utf-8";
+  if (result.source === "addic7ed" && /html/i.test(contentType) && !/-->/.test(buffer.toString("utf8"))) {
+    const page = buffer.toString("utf8");
+    if (/download limit|too many downloads|daily limit/i.test(page)) throw new SubtitleReadError("Addic7ed 下载额度已用完", { stage: "quota" });
+    if (/loginform|dologin\.php|log in to download/i.test(page)) {
+      if (sourceAccess.getStore() && accounts.addic) accounts.addicExpired = true;
+      throw new SubtitleReadError("请在设置中登录 Addic7ed", { stage: "login" });
+    }
+  }
   const dispositionName = parseContentDispositionFileName(response.headers.get("content-disposition") || "");
   const responsePathName = path.basename(new URL(response.url || downloadUrl).pathname);
   const fileName = sanitizeFileName(dispositionName || result.fileName || responsePathName || "subtitle.srt");
@@ -3553,6 +4047,27 @@ async function fetchSubtitleBytes(result, language) {
 
   logger.info(`拉取字幕字节完成: ${buffer.length} bytes`);
   return { buffer, contentType, fileName, httpStatus: response.status };
+}
+
+// 只接收原站交给浏览器的这份文件。验证、会话和下载次数均由原站管理。
+async function resumeSubHd(result, language) {
+  const sid = result.subHdId;
+  if (!/^[a-zA-Z0-9_-]+$/.test(sid) || result.detailUrl !== SUBHD_BASE_URL + "/a/" + sid) {
+    throw new SubtitleReadError("SubHD 结果已失效，请重新搜索", { stage: "no-link" });
+  }
+  let page;
+  try {
+    page = await accounts.readPage(result.detailUrl, "", "", "subhd", remoteReads.getStore());
+  } catch (error) {
+    throw new SubtitleReadError(error.message || "SubHD 验证未完成", { stage: "verification" });
+  }
+  if (page?.sid !== sid || typeof page.base64 !== "string" || !page.base64 || page.base64.length > 5600000) {
+    throw new SubtitleReadError("SubHD 未返回匹配的字幕", { stage: "verification" });
+  }
+  const buffer = Buffer.from(page.base64, "base64");
+  const fileName = sanitizeFileName(page.fileName || result.fileName);
+  const contentType = getSubtitleContentType(fileName);
+  return unpackSubHd(result, language, buffer, contentType, fileName);
 }
 
 async function fetchSubHdPayload(result, language) {
@@ -3600,7 +4115,8 @@ async function fetchSubHdPayloadOnce(result, language) {
   updateCookieJar(cookies, detailResponse);
   const detailHtml = await detailResponse.text();
   if (!new RegExp(`data-sid=["']${escapeRegExp(subtitleId)}["']|sid=["']${escapeRegExp(subtitleId)}["']`, "i").test(detailHtml)) {
-    throw new Error("SubHD 详情页没有可下载字幕");
+    checkDownloadPage(detailHtml, result.source);
+    throw new SubtitleReadError("SubHD 详情页没有可下载字幕", { stage: "no-link" });
   }
 
   // 10.3.3 请求一次性下载页
@@ -3609,11 +4125,17 @@ async function fetchSubHdPayloadOnce(result, language) {
     method: "POST",
     headers: buildSubHdSessionHeaders(cookies, detailUrl.href, baseUrl),
     body: JSON.stringify({ sid: subtitleId }),
+    allowErrorStatus: true,
   });
   updateCookieJar(cookies, prepareResponse);
-  const prepared = await prepareResponse.json();
+  const prepared = await prepareResponse.json().catch(() => null);
+  if (!prepareResponse.ok && !prepared?.wechatRequired && !/公众号|验证码|人机验证/.test(prepared?.msg || "")) {
+    throw new Error(`HTTP ${prepareResponse.status}: SubHD 准备下载`);
+  }
   if (prepared?.success !== true || !/^\/down\/[A-Za-z0-9_-]+$/.test(String(prepared?.url || ""))) {
-    throw new Error(String(prepared?.msg || "SubHD 准备下载失败"));
+    throw new SubtitleReadError(String(prepared?.msg || "SubHD 未返回下载页面"), {
+      stage: prepared?.wechatRequired || /公众号|验证码|人机验证/.test(prepared?.msg || "") ? "verification" : "no-link",
+    });
   }
 
   // 10.3.4 访问下载页并提交最终下载请求
@@ -3640,17 +4162,19 @@ async function fetchSubHdPayloadOnce(result, language) {
     allowErrorStatus: true,
   });
   const finalPayload = await finalApiResponse.json().catch(() => null);
-  if (finalPayload?.wechatRequired === true || /公众号/.test(finalPayload?.msg || "")) {
-    throw new SubtitleReadError("SubHD 需要公众号验证，请在原站完成下载", { stage: "subhd-verification" });
+  if (finalPayload?.wechatRequired === true || finalPayload?.turnstileRequired === true || /公众号|验证码|人机验证/.test(finalPayload?.msg || "")) {
+    throw new SubtitleReadError("SubHD 需要原站验证", { stage: "verification" });
   }
   if (!finalApiResponse.ok) throw new Error(`HTTP ${finalApiResponse.status}: SubHD 下载接口`);
   if (finalPayload?.success !== true || finalPayload?.pass !== true || !finalPayload?.url) {
-    throw new Error(String(finalPayload?.msg || "SubHD 下载验证未通过"));
+    throw new SubtitleReadError(String(finalPayload?.msg || "SubHD 未返回下载链接"), {
+      stage: finalPayload?.pass === false ? "verification" : "no-link",
+    });
   }
 
   // 10.3.5 下载真实字幕文件并自动解包
   const fileUrl = new URL(String(finalPayload.url), `${baseUrl}/`);
-  if (fileUrl.protocol !== "https:" && fileUrl.protocol !== "http:") throw new Error("SubHD 返回了无效下载地址");
+  if (fileUrl.protocol !== "https:" && fileUrl.protocol !== "http:") throw new SubtitleReadError("SubHD 返回了无效下载地址", { stage: "no-link" });
   const fileResponse = await fetchWithTimeout(fileUrl.href, {
     headers: { ...browserHeaders, referer: downloadPageUrl },
   });
@@ -3659,6 +4183,10 @@ async function fetchSubHdPayloadOnce(result, language) {
   const dispositionName = parseContentDispositionFileName(fileResponse.headers.get("content-disposition") || "");
   const responseName = decodeUrlFileName(fileResponse.url || fileUrl.href);
   const fileName = sanitizeFileName(dispositionName || responseName || result.fileName || `${subtitleId}.srt`);
+  return unpackSubHd(result, language, buffer, contentType, fileName);
+}
+
+async function unpackSubHd(result, language, buffer, contentType, fileName) {
   const extracted = await extractSubtitlePayload(buffer, contentType, fileName, language, {
     query: result.searchQuery,
     releaseName: result.releaseName || result.title,
@@ -3767,13 +4295,21 @@ async function fetchAssrtPayload(result, language) {
   let apiFileName = "";
   if (!downloadUrl) {
     if (!result.assrtToken || !result.assrtId) throw new Error("ASSRT 结果已失效，请重新搜索");
+    if (result.assrtToken === accounts.token && accounts.retryAt > Date.now()) {
+      throw new SubtitleReadError(accounts.notice, { stage: accounts.retryAt === Infinity ? "login" : "rate-limit" });
+    }
     const detailUrl = new URL(`${ASSRT_API_URL}/sub/detail`);
     detailUrl.searchParams.set("token", result.assrtToken);
     detailUrl.searchParams.set("id", String(result.assrtId));
-    const detailResponse = await fetchWithTimeout(detailUrl.href, { headers: browserHeaders });
-    const detail = await detailResponse.json();
+    const detailResponse = await fetchWithTimeout(detailUrl.href, { headers: browserHeaders, allowErrorStatus: true, redirect: "manual" });
+    const detail = await detailResponse.json().catch(() => null);
+    const issue = assrtIssue(detail, detailResponse.status);
+    if (issue) {
+      accounts.assrtFailure(result.assrtToken, issue);
+      throw new SubtitleReadError(issue, { stage: issue.includes("配额") ? "rate-limit" : issue.includes("Token") ? "login" : "unavailable" });
+    }
     const item = Array.isArray(detail?.sub?.subs) ? detail.sub.subs[0] : null;
-    if (!item?.url) throw new Error("ASSRT 没有返回可下载链接");
+    if (!item?.url) throw new SubtitleReadError("ASSRT 没有返回可下载链接", { stage: "no-link" });
     downloadUrl = item.url;
     apiFileName = item.filename || "";
   }
@@ -3787,9 +4323,6 @@ async function fetchAssrtPayload(result, language) {
   const dispositionName = parseContentDispositionFileName(response.headers.get("content-disposition") || "");
   const responsePathName = decodeUrlFileName(response.url || downloadUrl);
   const fileName = sanitizeFileName(dispositionName || apiFileName || result.fileName || responsePathName || "subtitle.srt");
-  if (/text\/html/i.test(contentType) && /<html\b|<!doctype\s+html/i.test(buffer.subarray(0, 512).toString("utf8"))) {
-    throw new Error("ASSRT 返回了网页而不是字幕文件，请稍后重试");
-  }
 
   // 10.5.3 自动解包并返回
   const extracted = await extractSubtitlePayload(buffer, contentType, fileName, language, {
@@ -3815,14 +4348,48 @@ async function fetchAvSubtitlesPayload(result, language) {
   logger.info("开始拉取 AVSubtitles 字幕...");
 
   // 11.1 建立会话并读取详情页
-  let cookieJar = "";
-  const fetchWithSession = async (url, referer, stage) => {
+  const session = accounts.av;
+  if (session.expired) throw new SubtitleReadError("登录已过期，请在设置中重新登录或退出账号", { stage: "login" });
+  if (result.browserDownload) {
+    const { file } = await accounts.openPage(result.detailUrl, undefined, true, "auto", remoteReads.getStore());
+    if (session.expired) throw new SubtitleReadError("登录已过期，请重新登录", { stage: "login" });
+    if (!file?.base64) {
+      if (file?.notice) checkDownloadPage(file.notice, result.source);
+      throw new SubtitleReadError(file?.error || "未取得字幕，请在原站核对下载记录", { stage: "restricted", httpStatus: file?.status });
+    }
+    const buffer = Buffer.from(file.base64, "base64");
+    const fileName = sanitizeFileName(parseContentDispositionFileName(file.disposition || "") || result.fileName || "subtitle.zip");
+    return unpackAvFile(buffer, file.type, fileName, language, result, 200);
+  }
+  let cookieJar = session.cookie || session.guestCookie || "";
+  const fetchWithSession = async (url, referer, stage, hops = 0) => {
+    if (new URL(url).origin !== AV_SUBTITLES_BASE_URL || session !== accounts.av) {
+      throw new SubtitleReadError("账号或下载地址已变化，请重新搜索", { stage: "restricted" });
+    }
     const response = await fetchWithTimeout(url, {
+      redirect: "manual",
       headers: { ...browserHeaders, referer: referer || AV_SUBTITLES_BASE_URL, cookie: cookieJar },
       allowErrorStatus: true,
     }).catch((error) => {
       throw new SubtitleReadError(error.message, { stage });
     });
+    if (session !== accounts.av) throw new SubtitleReadError("账号已更换，请重新搜索", { stage: "restricted" });
+    if (response.headers.get("cf-mitigated") === "challenge") {
+      const error = new SubtitleReadError("需要在原站完成验证", { stage: "verification" });
+      // 仅详情页未进入下载流程，可以在用户验证后安全接续。
+      error.resumeAv = stage === "detail-page" && hops === 0;
+      if (error.resumeAv && sourceAccess.getStore()) session.challengeUrl = url;
+      throw error;
+    }
+    if (session.cookie && (response.status === 401 || /\/login/i.test(response.headers.get("location") || ""))) {
+      session.expired = true;
+      throw new SubtitleReadError("登录已过期，请重新登录", { stage: "login" });
+    }
+    const location = response.headers.get("location");
+    if (hops < 3 && location && [301, 302, 303, 307, 308].includes(response.status)) {
+      cookieJar = mergeCookieJar(cookieJar, response);
+      return fetchWithSession(new URL(location, url).href, url, stage, hops + 1);
+    }
     if (!response.ok) {
       throw new SubtitleReadError(`AVSubtitles 请求失败: ${response.status}`, {
         stage, httpStatus: response.status, responseType: response.headers.get("content-type"),
@@ -3835,13 +4402,20 @@ async function fetchAvSubtitlesPayload(result, language) {
   const detailResponse = await fetchWithSession(result.detailUrl, AV_SUBTITLES_BASE_URL, "detail-page");
   const detailHtml = await detailResponse.text();
 
+  if (session.cookie && !loggedIn(detailHtml)) {
+    checkDownloadPage(detailHtml, result.source);
+    session.expired = true;
+    throw new SubtitleReadError("未确认登录，请重新登录或退出账号", { stage: "login" });
+  }
+
   // 11.2 解析下载页参数
   const subId = matchFirst(detailHtml, /name=["']subid["']\s+value=["']([^"']+)["']/i);
   const revId = matchFirst(detailHtml, /name=["']revid["']\s+value=["']([^"']+)["']/i);
   const declaredFileName = htmlDecode(stripTags(matchFirst(detailHtml, /<span\b[^>]*class=["']text-mono["'][^>]*>([\s\S]*?)<\/span>/i))).trim();
   if (!subId || !revId) {
+    checkDownloadPage(detailHtml, result.source);
     throw new SubtitleReadError("AVSubtitles 详情页没有找到下载参数", {
-      stage: "detail-page", httpStatus: detailResponse.status, responseType: detailResponse.headers.get("content-type"),
+      stage: "no-link", httpStatus: detailResponse.status, responseType: detailResponse.headers.get("content-type"),
     });
   }
 
@@ -3849,10 +4423,12 @@ async function fetchAvSubtitlesPayload(result, language) {
   const downloadPageUrl = `${AV_SUBTITLES_BASE_URL}/download_page.php?subid=${encodeURIComponent(subId)}&revid=${encodeURIComponent(revId)}`;
   const downloadPageResponse = await fetchWithSession(downloadPageUrl, result.detailUrl, "download-page");
   const downloadPageHtml = await downloadPageResponse.text();
+  if (session !== accounts.av) throw new SubtitleReadError("账号已更换", { stage: "restricted" });
   const href = matchFirst(downloadPageHtml, /href=["']([^"']*download_sub\.php\?subid=[^"']+)["']/i);
   if (!href) {
+    checkDownloadPage(downloadPageHtml, result.source);
     throw new SubtitleReadError("AVSubtitles 下载页没有找到最终下载地址", {
-      stage: "download-page", httpStatus: downloadPageResponse.status, responseType: downloadPageResponse.headers.get("content-type"),
+      stage: "no-link", httpStatus: downloadPageResponse.status, responseType: downloadPageResponse.headers.get("content-type"),
     });
   }
 
@@ -3864,6 +4440,10 @@ async function fetchAvSubtitlesPayload(result, language) {
   const dispositionName = parseContentDispositionFileName(fileResponse.headers.get("content-disposition") || "");
   const fileName = sanitizeFileName(dispositionName || declaredFileName || result.fileName || "subtitle.zip");
 
+  return unpackAvFile(buffer, contentType, fileName, language, result, fileResponse.status);
+}
+
+async function unpackAvFile(buffer, contentType, fileName, language, result, status) {
   // 11.5 解包并返回字幕
   const extracted = await extractSubtitlePayload(buffer, contentType, fileName, language, {
     query: result.searchQuery,
@@ -3872,7 +4452,7 @@ async function fetchAvSubtitlesPayload(result, language) {
     catalogCode: result.requestedCatalogCode || result.catalogCode,
   });
   logger.info("拉取 AVSubtitles 字幕完成", fileName);
-  return { ...(extracted || { buffer, contentType, fileName }), httpStatus: fileResponse.status, responseType: contentType };
+  return { ...(extracted || { buffer, contentType, fileName }), httpStatus: status, responseType: contentType };
 }
 
 function mergeCookieJar(cookieJar, response) {
@@ -3889,7 +4469,7 @@ function mergeCookieJar(cookieJar, response) {
   // 12.1 读取 Set-Cookie
   const setCookies = typeof response.headers.getSetCookie === "function"
     ? response.headers.getSetCookie()
-    : [response.headers.get("set-cookie")].filter(Boolean);
+    : splitSetCookieHeader(response.headers.get("set-cookie") || "");
   const pairs = new Map(
     String(cookieJar || "")
       .split(";")
@@ -3958,8 +4538,9 @@ async function resolveDownloadUrl(result, language) {
       return resolved;
     }
     if (hasSubtitleCatTranslationButton(html, language)) {
-      throw new Error("SubtitleCat 该语言只有站内翻译按钮，没有可直接下载的字幕");
+      throw new SubtitleReadError("SubtitleCat 该语言只有站内翻译按钮，没有可直接下载的字幕", { stage: "no-link" });
     }
+    checkDownloadPage(html, result.source);
   }
 
   // 11.3 解析 YIFY 详情页
@@ -3975,6 +4556,7 @@ async function resolveDownloadUrl(result, language) {
       logger.info("解析真实下载地址完成: yify");
       return resolved;
     }
+    checkDownloadPage(html, result.source);
   }
 
   // 11.4 解析 Subf2m 详情页
@@ -3992,6 +4574,7 @@ async function resolveDownloadUrl(result, language) {
       logger.info("解析真实下载地址完成: subf2m");
       return resolved;
     }
+    checkDownloadPage(html, result.source);
   }
 
   // 11.5 解析 MovieSubtitles 详情页
@@ -4007,6 +4590,7 @@ async function resolveDownloadUrl(result, language) {
       logger.info("解析真实下载地址完成: moviesubtitles");
       return resolved;
     }
+    checkDownloadPage(html, result.source);
   }
 
   // 11.6 解析 TVSubtitles 详情页和等待页
@@ -4028,6 +4612,7 @@ async function resolveDownloadUrl(result, language) {
       logger.info("解析真实下载地址完成: tvsubtitles");
       return resolved;
     }
+    checkDownloadPage(detailHtml, result.source);
   }
 
   logger.info("解析真实下载地址完成: empty");
@@ -4518,26 +5103,48 @@ function inspectResultCatalogIdentity(result, catalogIdentity) {
   return response;
 }
 
-function cacheResult(result) {
+function cacheResult(result, language) {
   // 3.4 缓存结果供预览和下载接口复用
-  const key = `${result.source}|${result.title}|${result.detailUrl}|${result.downloadUrl}|${result.language}|${result.fileName}`;
-  const id = createHash("sha1").update(key).digest("hex").slice(0, 16);
+  const key = ["local", "drive115"].includes(result.source) ? result.source + "|" + result.localRevision : `${result.source}|${result.title}|${result.detailUrl}|${result.downloadUrl}|${result.language}|${result.fileName}`;
+  const id = createHash("sha1").update(result.assrtToken ? key + "|" + result.assrtToken : key).digest("hex").slice(0, 16);
   const cached = { ...result, id };
   if (RESULT_CACHE.has(id)) RESULT_CACHE.delete(id);
   RESULT_CACHE.set(id, cached);
   while (RESULT_CACHE.size > MAX_RESULT_CACHE_ENTRIES) {
     RESULT_CACHE.delete(RESULT_CACHE.keys().next().value);
   }
-  return toPublicResult(cached);
+  return toPublicResult(cached, language);
 }
 
-function toPublicResult(result) {
+const publicSites = {
+  subtitlecat: "https://subtitlecat.com", yify: YIFY_BASE_URL, subf2m: SUBF2M_BASE_URL,
+  moviesubtitles: MOVIE_SUBTITLES_BASE_URL, tvsubtitles: TV_SUBTITLES_BASE_URL,
+  addic7ed: ADDIC7ED_BASE_URL, aiyi: AIYI_BASE_URL, assrt: ASSRT_BASE_URL,
+};
+
+function publicSitePage(result) {
+  const site = publicSites[result.source];
+  if (!site || !result.detailUrl) return;
+  try {
+    const url = new URL(result.detailUrl);
+    if (url.origin === site && !url.username && !url.password) return site + url.pathname;
+  } catch { return; }
+}
+
+function toPublicResult(result, language) {
   // 3.5 只返回前端展示需要的字段
   return {
     id: result.id,
     source: result.source,
     sourceLabel: result.sourceLabel,
+    ...(result.manualOnly && { manualOnly: true }),
+    sitePage: publicSitePage(result),
+    usesToken: result.assrtToken ? true : undefined,
+    ...(result.source === "addic7ed" && { deferred: !hasSubtitleRead(result, language) }),
+    ...(result.yifyPage && { yifyPage: true, deferred: !hasSubtitleRead(result, language) }),
     subHdId: result.source === "subhd" ? result.subHdId : undefined,
+    ...(result.source === "subhd" && hasSubtitleRead(result, language) && { subHdCached: true }),
+    ...(result.source === "avsubtitles" && avAvailability(result, language)),
     title: repairMojibakeText(result.title),
     fileName: sanitizeFileName(result.fileName),
     ext: result.ext,
@@ -4615,18 +5222,40 @@ async function fetchWithTimeout(url, options = {}) {
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     // 11.2 执行带超时请求
-    const response = await runtimeFetch(url, {
+    if (accounts?.userAgent && new URL(url).origin === AV_SUBTITLES_BASE_URL) {
+      fetchOptions.headers = { ...fetchOptions.headers, "user-agent": accounts.userAgent };
+    }
+    // Electron 的内置 fetch 可能在站点完成 TLS 握手前就触发约 10 秒的连接超时。
+    // 这个多页来源与 Android 共用可复用连接的 HTTPS 客户端。
+    const request = ((process.versions.electron && new URL(url).origin === TV_SUBTITLES_BASE_URL) ||
+      (new URL(url).origin === ADDIC7ED_BASE_URL && (process.versions.electron || runtimeFetch === nodeFetchCompat)))
+      ? nodeFetchCompat : runtimeFetch;
+    const response = await request(url, {
       ...fetchOptions,
       signal: controller ? controller.signal : fetchOptions.signal,
       timeoutMs,
     });
     if (!response.ok && !allowErrorStatus) {
+      if (response.status === 403 && new URL(url).origin === YIFY_BASE_URL) {
+        const html = (await response.text().catch(() => "")).slice(0, 32768);
+        const challenge = response.headers.get("cf-mitigated") === "challenge" ||
+          /_cf_chl_opt|\/cdn-cgi\/challenge-platform\//i.test(html);
+        const reason = challenge ? "Cloudflare 验证" :
+          /error\s*(?:code)?\s*1020|sorry, you have been blocked/i.test(html) ? "站点拒绝访问" :
+          /login required|please (?:sign|log) in/i.test(html) ? "需要登录" : "访问受限";
+        logger.info("YIFY 请求被拒绝", new URL(url).pathname.split("/")[1], reason,
+          response.headers.get("server") === "cloudflare" ? "Cloudflare" : "其他服务");
+        if (challenge && accounts?.yifyBrowser) accounts.yifyChallenge = true;
+        throw new SubtitleReadError("YIFY " + reason + "（HTTP 403）",
+          { stage: challenge ? "verification" : "access-denied", httpStatus: challenge ? undefined : 403 });
+      }
       throw new Error(`HTTP ${response.status}: ${redactSensitiveUrl(url)}`);
     }
     logger.info("请求远程资源完成", response.status, redactSensitiveUrl(url));
     return response;
   } catch (error) {
     // 11.3 标准化请求错误信息
+    if (error instanceof SubtitleReadError) throw error;
     const message = normalizeRemoteErrorMessage(error, url, timeoutMs);
     logger.info("请求远程资源完成: 失败", message);
     throw new Error(message);
@@ -4683,6 +5312,9 @@ function redactSensitiveUrl(value) {
 
 }
 
+// 连续读取剧集、详情、下载页时复用同站连接。
+const subtitlePageAgent = new https.Agent({ keepAlive: true, maxFreeSockets: 2 });
+
 async function nodeFetchCompat(url, options = {}) {
   /*
    * ================================================================================
@@ -4702,7 +5334,8 @@ async function nodeFetchCompat(url, options = {}) {
   const headers = normalizeRequestHeaders(options.headers || {});
   const body = normalizeRequestBody(options.body);
   const scope = remoteReads.getStore();
-  const requestLookup = await buildCompatRequestLookup(requestUrl.hostname);
+  const addic = requestUrl.origin === ADDIC7ED_BASE_URL;
+  const requestLookup = addic && addicDns?.until > Date.now() ? addicDns.lookup : await buildCompatRequestLookup(requestUrl.hostname);
   if (scope?.closed) throw new Error("读取已取消");
   if (body && !Object.keys(headers).some((key) => key.toLowerCase() === "content-length")) {
     headers["content-length"] = Buffer.byteLength(body);
@@ -4710,22 +5343,36 @@ async function nodeFetchCompat(url, options = {}) {
 
   // 12.2 发起请求并聚合响应字节
   return new Promise((resolve, reject) => {
+    let deadline, connecting = false;
+    const cancel = () => req.destroy(new Error("读取已取消"));
+    // Node 12 复用 socket 后，旧请求的 close 可能晚于下一次请求。
+    // 收完响应就移除计时器和取消回调，不能让它们关闭下一次请求。
+    const release = () => {
+      clearTimeout(deadline);
+      scope?.stops.delete(cancel);
+    };
     const req = transport.request(
       requestUrl,
       {
         method: options.method || (body ? "POST" : "GET"),
         headers,
         lookup: requestLookup,
+        agent: [ADDIC7ED_BASE_URL, TV_SUBTITLES_BASE_URL, MOVIE_SUBTITLES_BASE_URL].includes(requestUrl.origin) ? subtitlePageAgent : undefined,
       },
       (res) => {
         const chunks = [];
-        res.on("error", reject);
+        res.once("error", error => { release(); reject(error); });
         res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
         res.on("end", () => {
+          release();
           const status = Number(res.statusCode || 0);
           const location = res.headers.location;
           if (options.redirect !== "manual" && [301, 302, 303, 307, 308].includes(status) && location && redirects < MAX_FETCH_REDIRECTS) {
             const nextUrl = new URL(location, requestUrl).href;
+            if (addic && new URL(nextUrl).origin !== ADDIC7ED_BASE_URL) return reject(new Error("Addic7ed 返回了站外跳转"));
+            if (addic && options.showOnly && /^\/show\/\d+$/.test(new URL(nextUrl).pathname)) {
+              return resolve(createCompatResponse({ status: 200, url: nextUrl, headers: {}, buffer: Buffer.alloc(0) }));
+            }
             logger.info("Node 兼容请求跳转", redactSensitiveUrl(nextUrl));
             resolve(nodeFetchCompat(nextUrl, { ...options, redirects: redirects + 1, method: status === 303 ? "GET" : options.method }));
             return;
@@ -4744,19 +5391,65 @@ async function nodeFetchCompat(url, options = {}) {
     );
 
     // Android Node 12 没有全局 AbortController，直接关闭仍在读取的请求。
-    if (scope) {
-      const cancel = () => req.destroy(new Error("读取已取消"));
-      scope.stops.add(cancel);
-      req.once("close", () => scope.stops.delete(cancel));
-    }
+    scope?.stops.add(cancel);
+    req.once("close", release);
     // 12.3 处理超时和写入请求体
+    if (addic && !options.reconnected && requestLookup === dnsLookup) {
+      connecting = true;
+      deadline = setTimeout(() => req.destroy(new Error("Addic7ed 建连超时")), 6000);
+      req.once("socket", socket => {
+        const ready = () => { connecting = false; clearTimeout(deadline); };
+        if (!socket.connecting) ready();
+        else socket.once("secureConnect", ready);
+      });
+    }
+    if (requestUrl.origin === TV_SUBTITLES_BASE_URL) {
+      // socket 的空闲超时不覆盖所有建连阶段。
+      deadline = setTimeout(() => req.destroy(new Error("请求超时: TVSubtitles")), timeoutMs);
+      req.once("socket", socket => {
+        connecting = socket.connecting;
+        if (connecting) socket.once("secureConnect", () => { connecting = false; });
+      });
+    }
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error(`请求超时: ${redactSensitiveUrl(requestUrl.href)}`));
     });
-    req.on("error", reject);
+    req.once("error", error => {
+      release();
+      // 仅 TLS 建连失败可重连一次。已经发出的请求、站点拒绝和用户取消都不重放。
+      if (addic && connecting && !scope?.closed && !options.reconnected &&
+          (error.message === "Addic7ed 建连超时" || ["EAI_AGAIN", "ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH"].includes(error.code))) {
+        resolve(resolveAddicDns().then(() => nodeFetchCompat(url, { ...options, reconnected: true })));
+        return;
+      }
+      if (!addic && connecting && !options.reconnected && !scope?.closed &&
+          (/请求超时/.test(error.message) || ["ETIMEDOUT", "ECONNRESET"].includes(error.code))) {
+        logger.info("TVSubtitles 建连失败，重新连接一次");
+        resolve(nodeFetchCompat(url, { ...options, reconnected: true, timeoutMs: 15000 }));
+      } else reject(error);
+    });
     if (body) req.write(body);
     req.end();
   });
+}
+
+// 只在原站 TLS 建连失败时重新解析；保留原主机名、证书检查，不重发已提交的下载。
+let addicDns;
+async function resolveAddicDns() {
+  let answers;
+  try {
+    if (accounts.resolveAddic) answers = await accounts.resolveAddic();
+    else {
+      const response = await nodeFetchCompat("https://dns.google/resolve?name=www.addic7ed.com&type=A", { timeoutMs: 6500 });
+      answers = (await response.json()).Answer;
+    }
+  } catch { /* 系统和备用解析均不可用 */ }
+  const address = answers?.find(a => a.type === 1 && isPublicIpv4Address(a.data))?.data;
+  if (!address) throw new Error("Addic7ed 连接失败，请检查网络和 DNS");
+  addicDns = { until: Date.now() + 300000, lookup(_host, options, callback) {
+    if (options?.all) callback(null, [{ address, family: 4 }]);
+    else callback(null, address, 4);
+  }};
 }
 
 async function buildCompatRequestLookup(hostName) {
@@ -5204,7 +5897,7 @@ function withCorsHeaders(headers = {}) {
     ...headers,
     "access-control-allow-origin": "*",
     "access-control-allow-methods": "GET,POST,PUT,OPTIONS",
-    "access-control-allow-headers": "content-type,authorization,x-assrt-token",
+    "access-control-allow-headers": "content-type,authorization,x-assrt-token,x-source-session",
     "access-control-expose-headers": "content-disposition,content-length,content-type",
   };
 

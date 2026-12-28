@@ -1,5 +1,6 @@
+import { avOrigin } from "../lib/source-accounts.mjs";
 import { quickSync } from "./cloud-sync.mjs";
-import { app, safeStorage, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
+import { net, app, safeStorage, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access, mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -20,10 +21,13 @@ import {
   VIDEO_EXTENSIONS,
   analyzeMediaFile,
   compareMediaEntries,
-  findExistingSubtitles,
+  createExistingSubtitleMatcher,
 } from "../public/media-library.js";
 import { createScanExclusionMatcher } from "../public/scan-rules.js";
-import { startServer } from "../server.mjs";
+import { registerMonitor } from "./folder-monitor.mjs";
+import { createServer as createHttpServer } from "node:http";
+import { connect as connectTcp } from "node:net";
+import { startServer, isPublicIpv4Address } from "../server.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,6 +38,8 @@ const DEFAULT_WINDOW_STATE = { width: 1280, height: 820, maximized: false };
 const MIN_WINDOW_WIDTH = 980;
 const MIN_WINDOW_HEIGHT = 640;
 const LOG_MAX_BYTES = 2 * 1024 * 1024;
+// 测试包与正式版并存时不能接管正式版的设置、登录和右键菜单。
+const IS_TEST_BUILD = app.isPackaged && /-(?:alpha|beta|rc)(?:\.|$)/i.test(app.getVersion());
 const RUNTIME_DATA_DIR = resolveRuntimeDataDir();
 const LOG_DIR_PATH = path.join(RUNTIME_DATA_DIR, "logs");
 const LOG_FILE_PATH = path.join(LOG_DIR_PATH, "app.log");
@@ -80,6 +86,15 @@ async function bootApp() {
   const service = await startServer({ port: 0, dataDir: RUNTIME_DATA_DIR, secureStorage: safeStorage });
   runtimeServer = service.server;
   runtimeService = service;
+  service.accounts.readPage = (url, cookie, download, mode, scope) => mode === "addicLogin"
+    ? openAddicLogin(service.accounts.resolveAddic) : mode === "subhd"
+    ? openSubHdWindow(url, scope) : openAvWindow(url, cookie, download, mode, scope);
+  service.accounts.browserSession = true;
+  service.accounts.resolveAddic = async () => {
+    const response = await net.fetch("https://dns.google/resolve?name=www.addic7ed.com&type=A", { credentials: "omit", signal: AbortSignal.timeout(6000) });
+    return (await response.json()).Answer || [];
+  };
+  service.accounts.resetBrowser = resetAvSession;
 
   // 1.2 读取窗口状态
   const windowState = loadWindowState();
@@ -182,6 +197,293 @@ function bringMainWindowToFront() {
  * 3) 返回用户选择的目录路径
  */
 logger.info("开始绑定字幕保存目录接口...");
+
+registerMonitor(ipcMain, dialog, RUNTIME_DATA_DIR);
+
+function checkAccountSender(event) {
+  if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame ||
+      new URL(event.senderFrame.url).origin !== runtimeService.url) throw new Error("请在主窗口管理账号");
+}
+
+ipcMain.handle("subtitle:source-session", event => {
+  checkAccountSender(event);
+  return runtimeService.accounts.key;
+});
+
+ipcMain.handle("subtitle:login-av", event => {
+  checkAccountSender(event);
+  return openAvWindow();
+});
+
+// Chromium 没有按窗口设置 DNS 的接口。仅当首次加载连接失败时，让这个临时
+// 分区通过本机连接原站的 HTTPS 端口。TLS、证书检查和表单始终由 Chromium 处理。
+async function retryAddicLogin(win, resolveHost) {
+  const address = (await resolveHost()).find(a => a.type === 1 && isPublicIpv4Address(a.data))?.data;
+  if (!address || win.isDestroyed()) throw new Error("登录页连接失败");
+  const sockets = new Set();
+  const relay = createHttpServer((_req, res) => res.writeHead(403).end());
+  relay.on("connection", socket => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.setTimeout(65000, () => socket.destroy());
+  });
+  relay.on("connect", (req, client, head) => {
+    if (req.url !== "www.addic7ed.com:443") return client.destroy();
+    const remote = connectTcp(443, address, () => {
+      client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) remote.write(head);
+      client.pipe(remote).pipe(client);
+    });
+    const close = () => { client.destroy(); remote.destroy(); };
+    client.on("error", close).on("close", close);
+    remote.on("error", close).on("close", close);
+  });
+  await new Promise((resolve, reject) => {
+    relay.once("error", reject);
+    relay.listen(0, "127.0.0.1", resolve);
+  });
+  const stop = () => { relay.close(); for (const socket of sockets) socket.destroy(); };
+  if (win.isDestroyed()) return stop();
+  win.once("closed", stop);
+  const session = win.webContents.session;
+  const captchaProxy = await session.resolveProxy("https://www.google.com/recaptcha/api.js");
+  const pac = 'function FindProxyForURL(url, host) { if (host === "www.addic7ed.com") return "PROXY 127.0.0.1:' +
+    relay.address().port + '"; if (dnsDomainIs(host, ".google.com") || dnsDomainIs(host, ".gstatic.com")) return ' +
+    JSON.stringify(captchaProxy || "DIRECT") + '; return "DIRECT"; }';
+  await win.webContents.session.setProxy({ mode: "pac_script",
+    pacScript: "data:application/x-ns-proxy-autoconfig;base64," + Buffer.from(pac).toString("base64") });
+  await win.loadURL("https://www.addic7ed.com/login.php");
+}
+
+async function openAddicLogin(resolveHost) {
+  const origin = "https://www.addic7ed.com";
+  const win = new BrowserWindow({ width: 960, height: 760, title: "Addic7ed 登录",
+    webPreferences: { partition: "addic-" + randomUUID(), sandbox: true, contextIsolation: true, nodeIntegration: false } });
+  const wc = win.webContents;
+  wc.setWindowOpenHandler(() => ({ action: "deny" }));
+  const guard = (event, url) => { if (!url.startsWith(origin + "/")) event.preventDefault(); };
+  wc.on("will-navigate", guard);
+  wc.on("will-redirect", guard);
+  wc.session.on("will-download", event => event.preventDefault());
+  wc.session.setPermissionRequestHandler((_wc, _permission, respond) => respond(false));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { if (!win.isDestroyed()) win.destroy(); }, 300000);
+    let closing = false;
+    win.once("close", () => { closing = true; });
+    const fail = (error) => {
+      if (closing || win.isDestroyed() || error?.code === "ERR_ABORTED") return;
+      reject(new Error("Addic7ed 登录页连接失败，请检查网络"));
+      if (!win.isDestroyed()) win.destroy();
+    };
+    win.once("closed", () => { clearTimeout(timer); reject(new Error("已取消 Addic7ed 登录")); });
+    wc.on("dom-ready", async () => {
+      if (!wc.getURL().startsWith(origin + "/")) return;
+      try {
+        const signed = await wc.executeJavaScript('!!document.querySelector(\'a[href*="logout.php"]\')');
+        if (!signed || win.isDestroyed()) return;
+        const cookies = await wc.session.cookies.get({ url: origin + "/" });
+        const cookie = cookies.map(c => c.name + "=" + c.value).join("; ");
+        resolve({ signed, cookie });
+        if (!win.isDestroyed()) win.destroy();
+      } catch { fail(); }
+    });
+    wc.loadURL(origin + "/login.php").catch(error => {
+      if (!closing && !win.isDestroyed() && /ERR_(?:CONNECTION|NAME_NOT_RESOLVED|TIMED_OUT|TUNNEL_CONNECTION|PROXY_CONNECTION)/.test(error.message)) {
+        retryAddicLogin(win, resolveHost).catch(fail);
+      } else fail(error);
+    });
+  });
+}
+
+let subHdWindow;
+async function openSubHdWindow(target, scope) {
+  const sid = /^https:\/\/subhd\.tv\/a\/([\w-]+)$/.exec(target)?.[1];
+  if (!sid || scope?.closed) throw new Error("SubHD 任务已失效");
+  if (subHdWindow) throw new Error("请先完成当前 SubHD 验证");
+  const script = readFileSync(path.join(__dirname, "../public/subhd-page.js"), "utf8");
+  const win = subHdWindow = new BrowserWindow({
+    parent: mainWindow, width: 800, height: 820, autoHideMenuBar: true, title: "SubHD · 验证后自动继续",
+    webPreferences: { partition: "persist:subhd", sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  const web = win.webContents;
+  const session = web.session;
+  const allowed = url => url === target || /^https:\/\/subhd\.tv\/down\/[\w-]+$/.test(url);
+  web.setWindowOpenHandler(() => ({ action: "deny" }));
+  session.setPermissionRequestHandler((_web, _permission, done) => done(false));
+  const block = (event, url) => { if (!allowed(url)) event.preventDefault(); };
+  web.on("will-navigate", block);
+  web.on("will-redirect", block);
+  win.on("page-title-updated", event => event.preventDefault());
+  return new Promise((resolve, reject) => {
+    let done = false, timer, matched, pending;
+    const cancel = () => finish("SubHD 验证已取消");
+    function download(event, item, sender) {
+      if (sender !== web || pending || matched !== web.getURL() ||
+          !item.getURL().startsWith("blob:https://subhd.tv/") || item.getTotalBytes() > 4194304) {
+        event.preventDefault();
+        return finish("SubHD 未返回匹配文件或文件超过 4 MB");
+      }
+      pending = item;
+      const temp = path.join(app.getPath("temp"), "sf-subhd-" + randomUUID() + ".tmp");
+      const fileName = item.getFilename();
+      item.setSavePath(temp);
+      item.once("done", async (_event, state) => {
+        pending = null;
+        try {
+          if (state !== "completed" || (await stat(temp)).size > 4194304) throw new Error();
+          const base64 = (await readFile(temp)).toString("base64");
+          finish(null, { sid, fileName, base64 });
+        } catch { finish("SubHD 下载中断，请核对原站记录"); }
+        finally { await rm(temp, { force: true }).catch(() => {}); }
+      });
+    }
+    function finish(error, result) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(deadline);
+      scope?.stops.delete(cancel);
+      session.removeListener("will-download", download);
+      pending?.cancel();
+      subHdWindow = null;
+      if (!win.isDestroyed()) win.destroy();
+      if (error) reject(new Error(error));
+      else resolve(result);
+    }
+    async function poll() {
+      if (done) return;
+      const url = web.getURL();
+      if (allowed(url) && !web.isLoadingMainFrame()) {
+        try {
+          const status = await web.executeJavaScript(script + "(" + JSON.stringify(sid) + ")");
+          if (status === "blocked") return finish("SubHD 字幕编号不匹配");
+          if (status === "limited") return finish("SubHD 今日下载已达上限");
+          if (status === "matched") matched = url;
+        } catch { /* 原站切换页面时旧上下文会被释放。 */ }
+      }
+      if (!done) timer = setTimeout(poll, 450);
+    }
+    const deadline = setTimeout(() => finish("SubHD 验证超时"), 300000);
+    scope?.stops.add(cancel);
+    win.on("closed", cancel);
+    web.on("did-start-navigation", (_e, _url, _same, main) => { if (main) matched = null; });
+    session.on("will-download", download);
+    win.loadURL(target).then(poll, () => finish("SubHD 原站加载失败"));
+  });
+}
+
+let avWindow, avSession, avCookie;
+async function resetAvSession() {
+  if (avWindow && !avWindow.isDestroyed()) avWindow.destroy();
+  const old = avSession;
+  avSession = avCookie = undefined;
+  await old?.clearStorageData();
+}
+
+async function openAvWindow(target, cookie = "", download = "", mode = "auto", scope) {
+  if (avWindow && !avWindow.isDestroyed()) throw new Error("请先完成当前原站操作");
+  if (target && !/^https:\/\/www\.avsubtitles\.com\/(?:profile\/|search_results\.php\?.+|movie\d+\/[^?#]+)?$/.test(target)) {
+    throw new Error("原站地址不匹配");
+  }
+  // 同一会话复用内存分区。重启仅从用户选择记住的加密数据恢复。
+  if (!target || cookie !== avCookie) await resetAvSession();
+  if (scope?.closed) throw new Error("原站任务已取消");
+  const login = new BrowserWindow({
+    parent: mainWindow, show: !target || mode === "verify", width: 760, height: 740, autoHideMenuBar: true,
+    webPreferences: { ...(avSession ? { session: avSession } : { partition: "av-" + randomUUID() }),
+      sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  avWindow = login;
+  const web = login.webContents;
+  const isolated = web.session;
+  const restore = !avSession;
+  if (restore) {
+    avSession = isolated;
+    isolated.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
+    isolated.on("will-download", event => event.preventDefault());
+  }
+  web.setWindowOpenHandler(() => ({ action: "deny" }));
+  for (const type of ["will-navigate", "will-redirect"]) web.on(type, (event, url) => {
+    if (!url.startsWith(avOrigin + "/")) event.preventDefault();
+  });
+  return new Promise((resolve, reject) => {
+    let busy = false, downloading = false, poll, timeout, unknown = 0;
+    const stop = () => { if (!login.isDestroyed()) login.destroy(); };
+    const fail = message => { reject(new Error(message)); stop(); };
+    scope?.stops.add(stop);
+    login.once("closed", () => {
+      clearTimeout(timeout);
+      clearInterval(poll);
+      scope?.stops.delete(stop);
+      if (target) reject(new Error(downloading ? "下载已中断，请核对原站记录" : "原站验证未完成"));
+      resolve("");
+    });
+    const inspect = async () => {
+      if (busy || downloading || login.isDestroyed() || web.isLoadingMainFrame()) return;
+      const current = web.getURL();
+      if (!current.startsWith(avOrigin + "/")) return;
+      busy = true;
+      try {
+        const page = await web.executeJavaScript(readFileSync(path.join(__dirname, "../public/av-page.js"), "utf8"));
+        if (login.isDestroyed() || current !== web.getURL()) return;
+        if (page?.challenge) {
+          if (mode === "quiet") { resolve({ challenge: true }); stop(); }
+          else if (!login.isVisible()) login.show();
+          return;
+        }
+        if (!page || (target && current !== target && !current.startsWith(avOrigin + "/login"))) {
+          if (target && ++unknown > 12) fail("未识别原站页面，请稍后重试");
+          return;
+        }
+        if (!target && !page.signed) return;
+        if (download && current === target && (download === "signed" ? page.signed : page.guest && !page.signed)) {
+          downloading = true;
+          page.file = await web.executeJavaScript(readFileSync(path.join(__dirname, "../public/av-download.js"), "utf8"));
+        }
+        const cookies = await isolated.cookies.get({ url: avOrigin + "/" });
+        if (login.isDestroyed() || current !== web.getURL()) return;
+        avCookie = cookies.map(c => c.name + "=" + c.value).join("; ");
+        if (target) resolve({ ...page, cookie: avCookie });
+        else {
+          if (!avCookie) return;
+          const id = randomUUID();
+          runtimeService.accounts.offer(id, avCookie, true);
+          resolve(id);
+        }
+        stop();
+      } catch {
+        if (downloading) fail("下载中断，请核对原站记录");
+      } finally { busy = false; }
+    };
+    web.on("did-finish-load", inspect);
+    poll = setInterval(inspect, 1000);
+    if (target) timeout = setTimeout(() => fail("原站验证超时"), 295000);
+    void (async () => {
+      if (restore) for (const pair of cookie.split(";")) {
+        const split = pair.indexOf("=");
+        if (split < 1) continue;
+        await isolated.cookies.set({ url: avOrigin + "/", name: pair.slice(0, split).trim(),
+          value: pair.slice(split + 1), secure: true, httpOnly: true, path: "/" });
+      }
+      if (!login.isDestroyed()) await login.loadURL(target || avOrigin + "/login.php");
+    })().catch(error => {
+      if (!login.isDestroyed() && error.code !== "ERR_ABORTED") fail("原站窗口加载失败");
+    });
+  });
+}
+
+ipcMain.handle("subtitle:library", async (event, action, id) => {
+  const library = runtimeService.library;
+  if (action === "add") {
+    const selected = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {
+      title: "选择只读字幕库", properties: ["openDirectory", "multiSelections"],
+    });
+    if (!selected.canceled) return library.refresh({ add: selected.filePaths });
+  }
+  if (action === "remove") return library.refresh({ remove: id });
+  if (action === "refresh") return library.refresh();
+  return library.status();
+});
 
 // 2.1 绑定目录选择接口
 ipcMain.handle("subtitle:select-download-dir", async (event) => {
@@ -319,7 +621,7 @@ ipcMain.handle("subtitle:save", async (event, payload = {}) => {
         const body = await response.json().catch(() => null);
         message = String(body?.detail || body?.error || message);
       }
-      return { saved: false, error: message };
+      return { saved: false, error: message, subtitleFailure: true };
     }
     const dispositionFileName = parseContentDispositionFileName(response.headers.get("content-disposition") || "");
     const sourceFileName = sanitizeWindowsFileName(dispositionFileName || fallbackFileName);
@@ -335,7 +637,7 @@ ipcMain.handle("subtitle:save", async (event, payload = {}) => {
         logger.info("保存字幕文件完成: 保存目录无效");
         return { saved: false, error: "保存目录无效，请重新选择位置" };
       }
-      if (preferredBaseName) {
+      if (preferredBaseName || payload.version) {
         // 只比较当前视频同名系列的实际文件，删除过中间版本也能命中。
         const ext = path.extname(finalFileName);
         const base = path.basename(finalFileName, ext).toLowerCase();
@@ -351,7 +653,7 @@ ipcMain.handle("subtitle:save", async (event, payload = {}) => {
           }
         }
       }
-      targetPath = await writeAvailableSubtitleFile(downloadDir, finalFileName, buffer, preferredBaseName ? payload.version || 1 : 0);
+      targetPath = await writeAvailableSubtitleFile(downloadDir, finalFileName, buffer, payload.version || (preferredBaseName ? 1 : 0));
     } else {
       const selected = await dialog.showSaveDialog(owner, {
         title: "保存字幕",
@@ -458,7 +760,7 @@ ipcMain.handle("subtitle:start-sync", async (event, payload = {}) => {
       if (!videoStat.isFile()) throw new Error("本地视频不存在");
     }
     if (!downloadDir || !path.isAbsolute(downloadDir)) throw new Error("请先选择字幕保存位置");
-    await mkdir(downloadDir, { recursive: true });
+    if (!(await stat(downloadDir)).isDirectory()) throw new Error("请重新选择字幕保存位置");
     const subtitleBytes = Buffer.byteLength(subtitleText, "utf8");
     if (!subtitleText.trim()) throw new Error("当前预览没有可校时的字幕内容");
     if (subtitleBytes > MAX_SYNC_SUBTITLE_BYTES) throw new Error("字幕文件过大，无法自动校时");
@@ -736,14 +1038,14 @@ function rememberSyncedCopy(job, buffer) {
   return { copyName: job.finalFileName, videoId: job.target.id };
 }
 
-ipcMain.handle("subtitle:save-synced-copy", async (event, id) => {
+ipcMain.handle("subtitle:save-synced-copy", async (event, id, destination) => {
   const copy = lastSyncedCopy;
   const drive = runtimeService.drive115;
   if (!copy || copy.jobId !== id || copy.sender !== event.sender || copy.session !== drive.session?.identity) {
     return { error: "校时结果或账号已变化，请重新校时" };
   }
   try {
-    const result = await drive.save(copy.target, { fileName: copy.fileName, buffer: copy.buffer }, false, copy.target.accountId);
+    const result = await drive.save(copy.target, { fileName: copy.fileName, buffer: copy.buffer }, false, copy.target.accountId, destination);
     if (lastSyncedCopy === copy) lastSyncedCopy = null;
     return result;
   } catch (error) { return { error: error.message }; }
@@ -1021,6 +1323,7 @@ async function scanVideoFiles(directory, options = {}) {
     const seriesMetadata = mergeNfoMetadata(current.inheritedNfoMetadata, nfoFiles.get("tvshow.nfo"));
     const directoryMetadata = mergeNfoMetadata(seriesMetadata, nfoFiles.get("movie.nfo"));
 
+    let matchSubtitles;
     // 6.3 收集视频文件并解析媒体身份
     for (const entry of entries) {
       const fullPath = path.join(current.directory, entry.name);
@@ -1041,11 +1344,13 @@ async function scanVideoFiles(directory, options = {}) {
       const sameNameNfo = nfoFiles.get(`${path.basename(entry.name, path.extname(entry.name)).toLowerCase()}.nfo`);
       const nfoMetadata = mergeNfoMetadata(directoryMetadata, sameNameNfo);
       const media = analyzeMediaFile(entry.name, { parentNames: current.parentNames, nfoMetadata });
-      const existingSubtitles = findExistingSubtitles(entry.name, subtitleNames, { parentNames: current.parentNames });
+      matchSubtitles ??= createExistingSubtitleMatcher(subtitleNames, { parentNames: current.parentNames });
+      const existingSubtitles = matchSubtitles(entry.name);
       results.push({
         name: entry.name,
         path: fullPath,
         relativePath,
+        parentNames: current.parentNames,
         ...media,
         hasSubtitle: existingSubtitles.length > 0,
         existingSubtitleCount: existingSubtitles.length,
@@ -1801,7 +2106,7 @@ function bindAppLifecycle() {
 
   // 16.1 Electron 就绪后启动应用
   app.whenReady().then(async () => {
-    await migrateContextMenuRegistration();
+    if (!IS_TEST_BUILD) await migrateContextMenuRegistration();
     configureApplicationMenu();
     await bootApp();
   }).catch(handleStartupFailure);
@@ -1867,11 +2172,12 @@ function resolveRuntimeDataDir() {
   // 17.1 便携版使用外层启动器目录，安装版使用已安装程序目录
   const portableDir = resolvePortableExecutableDir();
   const appRoot = app.isPackaged ? portableDir || path.dirname(app.getPath("exe")) : path.join(__dirname, "..");
-  const preferredDir = path.join(appRoot, app.isPackaged ? "SubtitleFinderData" : ".subtitle-finder-data");
+  const dataName = IS_TEST_BUILD ? "SubtitleFinderTestData" : "SubtitleFinderData";
+  const preferredDir = path.join(appRoot, app.isPackaged ? dataName : ".subtitle-finder-data");
   if (isWritableDirectoryCandidate(preferredDir)) return preferredDir;
 
   // 17.2 权限不足时回退 Electron 默认目录
-  return path.join(app.getPath("userData"), "SubtitleFinderData");
+  return path.join(app.getPath("userData"), dataName);
 }
 
 function isWritableDirectoryCandidate(directory) {

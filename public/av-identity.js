@@ -1,7 +1,3 @@
-const logger = {
-  info: (...args) => console.info("[SubtitleFinderAvIdentity]", ...args),
-};
-
 const STANDARD_SEPARATOR = String.raw`[-_.\s]+`;
 const STANDARD_SUFFIX = String.raw`(?:[-_\s]?(?:uncensored|mp4|hhb|uc|ch|ver|[a-z]))?`;
 // MIDA 文件会给三位编号补零，例如 mida00458 对应 MIDA-458。
@@ -113,7 +109,6 @@ const AV_NUMBER_PATTERNS = [
  * 2) 忽略大小写、横线、下划线和空格差异
  */
 export function normalizeAvIdentity(value) {
-  logger.info("开始标准化番号身份...");
 
   // 1.1 只保留比较所需的字母和数字。
   const result = String(value || "")
@@ -122,7 +117,6 @@ export function normalizeAvIdentity(value) {
     .replace(/[^A-Z0-9]/g, "")
     .replace(MIDA_NUMBER_PADDING, "$1");
 
-  logger.info("标准化番号身份完成", result);
   return result;
 }
 
@@ -135,13 +129,11 @@ export function normalizeAvIdentity(value) {
  * 2) 返回标准写法、比较键和各字幕站检索变体
  */
 export function extractAvIdentity(value, options = {}) {
-  logger.info("开始提取番号身份...", value);
 
   // 2.1 先统一兼容字符，并排除已知不属于番号的账号文件。
   const sourceText = String(value || "");
   const normalizedName = normalizeSourceText(sourceText);
   if (!normalizedName || isExcludedAccountName(normalizedName)) {
-    logger.info("提取番号身份完成: 不适用");
     return null;
   }
 
@@ -150,7 +142,6 @@ export function extractAvIdentity(value, options = {}) {
   const recovery = stripRecoverySequencePrefix(cleanedName, normalizedName);
   const candidate = findAvNumberMatch(recovery.value, normalizedName, options);
   if (!candidate) {
-    logger.info("提取番号身份完成: 未识别");
     return null;
   }
 
@@ -166,7 +157,6 @@ export function extractAvIdentity(value, options = {}) {
     reason: candidate.reason,
   };
 
-  logger.info("提取番号身份完成", result.canonicalCode);
   return result;
 }
 
@@ -179,14 +169,12 @@ export function extractAvIdentity(value, options = {}) {
  * 2) 只有完整标准码相同才视为精确命中
  */
 export function sameAvIdentity(left, right) {
-  logger.info("开始比较番号身份...");
 
   // 3.1 支持传入身份对象、标准码或原始文件名。
   const leftKey = resolveAvIdentityKey(left);
   const rightKey = resolveAvIdentityKey(right);
   const matched = Boolean(leftKey && rightKey && leftKey === rightKey);
 
-  logger.info("比较番号身份完成", matched);
   return matched;
 }
 
@@ -199,19 +187,16 @@ export function sameAvIdentity(left, right) {
  * 2) 兼容横线、空格和紧凑写法的站内索引
  */
 export function buildAvSearchTerms(identity) {
-  logger.info("开始生成番号检索词...");
 
   // 4.1 先解析标准码，无法识别时不生成模糊词。
   const canonicalCode = resolveCanonicalCode(identity);
   if (!canonicalCode) {
-    logger.info("生成番号检索词完成: empty");
     return [];
   }
 
   // 4.2 去重并保持站点优先使用的标准写法在首位。
   const result = buildVariantsFromCanonical(canonicalCode);
 
-  logger.info("生成番号检索词完成", result.join(" | "));
   return result;
 }
 
@@ -323,13 +308,11 @@ function hasReliableLongPrefixShape(match, normalizedName, options) {
    * 1) 保留 MURIKURI-009 一类真实长前缀番号
    * 2) 阻止 Episode.01 一类普通媒体文件进入 AV 模式
    */
-  logger.info("开始校验长前缀番号格式...");
 
   // 5.1 排除媒体文件中常见的非番号长词。
   const rawPrefix = String(match[1] || "");
   const prefix = rawPrefix.toUpperCase();
   if (GENERIC_LONG_PREFIXES.has(prefix)) {
-    logger.info("校验长前缀番号格式完成: generic");
     return false;
   }
 
@@ -339,12 +322,10 @@ function hasReliableLongPrefixShape(match, normalizedName, options) {
   const separator = matchedText.slice(rawPrefix.length, matchedText.length - String(match[2] || "").length);
   const numericPart = Number(match[2] || 0);
   if (String(match[2] || "").length === 4 && numericPart >= 1900 && numericPart <= 2099 && !/[-_]/.test(separator)) {
-    logger.info("校验长前缀番号格式完成: year");
     return false;
   }
   const matched = /[-_]/.test(separator) || hasRecoveryMarker || Boolean(options?.allowLooseCode);
 
-  logger.info("校验长前缀番号格式完成", matched);
   return matched;
 }
 

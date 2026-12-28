@@ -32,10 +32,6 @@ const RELEASE_NOISE_PATTERN = /\b(4320p|2160p|1080p|720p|576p|480p|4k|8k|uhd|hdr
 const RELEASE_FLAG_PATTERN = /\b(complete|proper|repack|rerip|internal|limited|extended|uncut|multi|dual|dubbed|subbed|chs|cht|eng|jpn)\b/gi;
 const SEASON_FOLDER_PATTERN = /^(?:season|series|s)\s*0?(\d{1,2})$|^第\s*0?(\d{1,2})\s*季$/i;
 
-const logger = {
-  info: (...args) => console.info("[SubtitleFinderMedia]", ...args),
-};
-
 /*
  * ================================================================================
  * 步骤1：解析媒体文件名
@@ -46,7 +42,6 @@ const logger = {
  * 3) 保留视频原始主文件名，供字幕下载时同名保存
  */
 export function analyzeMediaFile(fileName, options = {}) {
-  logger.info("开始解析媒体文件名...", fileName);
 
   // 1.1 读取文件名和父目录上下文
   const safeFileName = String(fileName || "video");
@@ -61,7 +56,9 @@ export function analyzeMediaFile(fileName, options = {}) {
   const year = fileYear || extractYear(parentTitle);
   const identity = extractAvIdentity(safeFileName);
   // 带季集号的发行名里，剧名后的年份可能被识别为「剧名-年份」编号。
-  const avIdentity = episodeInfo && fileYear && identity?.canonicalCode.endsWith(`-${fileYear}`) ? null : identity;
+  // Season 目录中的 EP01 是集号，脱离剧集上下文时仍按原规则识别番号。
+  const episodeOnly = episodeInfo && /^(?:EP|Episode)\s*\d{1,3}(?:\s|$)/i.test(readableStem);
+  const avIdentity = episodeOnly || (episodeInfo && fileYear && identity?.canonicalCode.endsWith(`-${fileYear}`)) ? null : identity;
 
   // 1.4 选择并清理标题
   const titleSource = episodeInfo
@@ -100,7 +97,6 @@ export function analyzeMediaFile(fileName, options = {}) {
     catalogReason: avIdentity?.reason || "",
   };
   const enriched = applyNfoMetadata(result, options.nfoMetadata);
-  logger.info("解析媒体文件名完成", enriched.query);
   return enriched;
 }
 
@@ -113,12 +109,10 @@ export function analyzeMediaFile(fileName, options = {}) {
  * 2) 保留文件名解析结果，并生成中英文检索别名
  */
 export function applyNfoMetadata(media, metadata) {
-  logger.info("开始合并 NFO 媒体身份...");
 
   // 1.5.1 没有结构化 NFO 时返回原解析结果
   const nfo = metadata && typeof metadata === "object" ? metadata : null;
   if (!nfo) {
-    logger.info("合并 NFO 媒体身份完成: none");
     return media;
   }
 
@@ -139,7 +133,6 @@ export function applyNfoMetadata(media, metadata) {
         sourceFile: String(nfo.sourceFile || "").slice(0, 260),
       },
     };
-    logger.info("合并 NFO 媒体身份完成: 保留番号", result.catalogCode);
     return result;
   }
 
@@ -197,7 +190,6 @@ export function applyNfoMetadata(media, metadata) {
       sourceFile: String(nfo.sourceFile || "").slice(0, 260),
     },
   };
-  logger.info("合并 NFO 媒体身份完成", result.query);
   return result;
 }
 
@@ -213,6 +205,21 @@ export function applyNfoMetadata(media, metadata) {
  */
 export function findExistingSubtitles(videoFileName, subtitleFileNames, options = {}) {
   return createExistingSubtitleMatcher(subtitleFileNames, options)(videoFileName);
+}
+
+// Android 按目录连续传输。首项携带列表，后续项共用一次解析，不把整份列表写进批次。
+export function resolveScanSubtitles(files) {
+  let directory, match;
+  return files.map(file => {
+    if (Array.isArray(file.existingSubtitles)) return file;
+    const { subtitleNames, ...video } = file;
+    if (Array.isArray(subtitleNames)) {
+      directory = file.targetDirectory;
+      match = createExistingSubtitleMatcher(subtitleNames, { parentNames: file.parentNames });
+    }
+    video.existingSubtitles = match && directory === file.targetDirectory ? match(file.name) : [];
+    return video;
+  });
 }
 
 function discNumber(stem) {
@@ -463,7 +470,7 @@ function normalizeSeparators(value) {
     .trim();
 }
 
-function normalizeComparableText(value) {
+export function normalizeComparableText(value) {
   // 2.7 保留字母、数字和中文，生成不受标点影响的比较值
   return (String(value || "").normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).join("");
 }

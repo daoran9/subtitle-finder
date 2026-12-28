@@ -53,6 +53,77 @@ import org.xmlpull.v1.XmlPullParser;
 
 @CapacitorPlugin(name = "SubtitleFinderNative")
 public class SubtitleFinderNativePlugin extends Plugin {
+    private volatile byte[] sourceDataKey;
+
+    @PluginMethod
+    public void avPage(PluginCall call) {
+        String id = call.getString("id", "");
+        AvLogin.PageReceiver receiver = (page, cookie) -> {
+            try {
+                sendSourceEvent("av-page-result", id, page, cookie);
+                call.resolve();
+            } catch (Exception error) { call.reject("原站响应发送失败"); }
+        };
+        try {
+            // mobileStorage 的 AES-GCM 格式为 IV、认证标签、正文。
+            byte[] sealed = Base64.decode(call.getString("sealed", ""), Base64.NO_WRAP);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, new javax.crypto.spec.SecretKeySpec(sourceDataKey, "AES"),
+                new GCMParameterSpec(128, sealed, 0, 12));
+            byte[] body = new byte[sealed.length - 12];
+            System.arraycopy(sealed, 28, body, 0, sealed.length - 28);
+            System.arraycopy(sealed, 12, body, body.length - 16, 16);
+            JSONObject job = new JSONObject(new String(cipher.doFinal(body), "UTF-8"));
+            if (!id.equals(job.getString("id")) || Math.abs(System.currentTimeMillis() - job.getLong("time")) > 15000)
+                throw new java.io.IOException();
+            String url = job.getString("url");
+            String cookie = job.getString("cookie");
+            String download = job.optString("download", "");
+            getActivity().runOnUiThread(() -> {
+                if ("subhd".equals(job.optString("mode"))) SubHdWindow.open(getActivity(), id, url, receiver);
+                else if ("yify".equals(job.optString("mode"))) YifyWindow.open(getActivity(), id, url, receiver);
+                else if ("addicLogin".equals(job.optString("mode"))) AddicLogin.open(getActivity(), id, receiver);
+                else AvLogin.read(getActivity(), id, url, cookie, download, job.optString("mode", "auto"), receiver);
+            });
+        } catch (Exception error) { receiver.accept("{\"error\":\"请重新打开原站\"}", ""); }
+    }
+
+    private final String sourceKey = java.util.UUID.randomUUID().toString();
+
+    private void sendSourceEvent(String name, String... args) throws Exception {
+        NodeJSPlugin plugin = (NodeJSPlugin)getBridge().getPlugin("NodeJS").getInstance();
+        JSONObject event = new JSONObject().put("event", "subtitle-finder:" + name)
+            .put("payload", new org.json.JSONArray(Arrays.asList(args)).toString());
+        if (!new NodeJS(plugin).SendEventMessage(event)) throw new java.io.IOException();
+    }
+
+    @PluginMethod
+    public void sourceSession(PluginCall call) {
+        try {
+            sendSourceEvent("source-session", sourceKey, android.webkit.WebSettings.getDefaultUserAgent(getContext()));
+            JSObject response = new JSObject();
+            response.put("key", sourceKey);
+            call.resolve(response);
+        } catch (Exception e) { call.reject("内置服务未就绪"); }
+    }
+
+    @PluginMethod
+    public void stopAvPage(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            AvLogin.stop(call.getString("id", ""), call.getBoolean("reset", false));
+            SubHdWindow.stop(call.getString("id", ""));
+            YifyWindow.stop(call.getString("id", ""));
+            AddicLogin.stop(call.getString("id", ""));
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void loginAv(PluginCall call) {
+        getActivity().runOnUiThread(() -> AvLogin.show(getActivity(), call,
+            (id, cookie) -> sendSourceEvent("av-login", id, cookie)));
+    }
+
     // 将解封后的数据密钥直接交给进程内 Node，不经过 WebView 和本地 HTTP。
     @PluginMethod
     public void unlockDriveVault(PluginCall call) {
@@ -85,11 +156,122 @@ public class SubtitleFinderNativePlugin extends Plugin {
                 bytes = cipher.doFinal(Base64.decode(wrapped, Base64.NO_WRAP));
             }
             NodeJSPlugin plugin = (NodeJSPlugin)getBridge().getPlugin("NodeJS").getInstance();
+            sourceDataKey = bytes;
             JSONObject event = new JSONObject().put("event", "subtitle-finder:vault")
                 .put("payload", new org.json.JSONArray().put(Base64.encodeToString(bytes, Base64.NO_WRAP)).toString());
             if (!new NodeJS(plugin).SendEventMessage(event)) { call.reject("内置服务未就绪"); return; }
             call.resolve();
         } catch (Exception error) { call.reject("设备安全存储不可用"); }
+    }
+
+    @PluginMethod
+    public void folderMonitor(PluginCall call) {
+        execute(() -> {
+            try {
+                android.content.SharedPreferences prefs = getContext().getSharedPreferences("folder-monitor", 0);
+                String action = call.getString("action", "");
+                JSObject response = new JSObject();
+                if ("save".equals(action)) {
+                    if (!prefs.edit().putString("state", call.getString("state", "null")).commit()) throw new java.io.IOException();
+                } else if ("load".equals(action)) {
+                    response.put("state", prefs.getString("state", "null"));
+                } else if ("list".equals(action)) {
+                    JSONObject state = new JSONObject(prefs.getString("state", "{}"));
+                    JSONObject config = state.getJSONObject("config");
+                    if (!state.getBoolean("enabled") || config.optBoolean("cloud")) throw new java.io.IOException();
+                    response.put("files", monitorFiles(Uri.parse(config.getString("directory")), config.getJSONObject("rules"),
+                        call.getString("parent", ""), call.getString("relative", "")));
+                } else throw new java.io.IOException();
+                call.resolve(response);
+            } catch (Exception error) { call.reject("监测目录或本机记录不可用，请检查授权和剩余空间"); }
+        });
+    }
+
+    private JSArray monitorFiles(Uri tree, JSONObject rules, String parent, String relative) throws Exception {
+        List<ScanExclusionRule> folderRules = compileScanExclusionRules(new JSArray(rules.getJSONArray("scanFolderExclusionRules").toString()));
+        List<ScanExclusionRule> videoRules = compileScanExclusionRules(new JSArray(rules.getJSONArray("scanVideoExclusionRules").toString()));
+        JSArray files = new JSArray();
+        ContentResolver resolver = getContext().getContentResolver();
+        Deque<String[]> stack = new ArrayDeque<>();
+        String rootId = DocumentsContract.getTreeDocumentId(tree);
+        stack.push(new String[]{parent.isEmpty() ? rootId : DocumentsContract.getDocumentId(Uri.parse(parent)), relative});
+        Set<String> visited = new HashSet<>();
+        String[] fields = { DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED };
+        while (!stack.isEmpty()) {
+            String[] current = stack.pop();
+            if (!visited.add(current[0])) continue;
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, current[0]);
+            List<JSObject> videos = new ArrayList<>();
+            JSArray subtitles = new JSArray();
+            try (android.database.Cursor cursor = resolver.query(children, fields, null, null, null)) {
+                if (cursor == null || cursor.getExtras().getBoolean(DocumentsContract.EXTRA_LOADING, false)) throw new java.io.IOException();
+                while (cursor.moveToNext()) {
+                    String id = cursor.getString(0), name = cursor.getString(1);
+                    if (name == null || id == null) continue;
+                    String file = joinRelativePath(current[1], name);
+                    if (DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(2))) {
+                        if (parent.isEmpty() && !shouldExcludeScanPath(file, folderRules)) stack.push(new String[]{id, file});
+                    } else if (isSubtitleFile(name) && (cursor.isNull(3) || cursor.getLong(3) > 0)) {
+                        subtitles.put(name);
+                    } else if (isVideoFile(name) && !shouldExcludeScanPath(file, videoRules)) {
+                        JSObject video = new JSObject();
+                        video.put("key", id);
+                        video.put("name", name);
+                        video.put("path", DocumentsContract.buildDocumentUriUsingTree(tree, id).toString());
+                        video.put("relativePath", file);
+                        video.put("targetDirectory", DocumentsContract.buildDocumentUriUsingTree(tree, current[0]).toString());
+                        video.put("bytes", cursor.getLong(3));
+                        video.put("modified", cursor.getLong(4));
+                        videos.add(video);
+                    }
+                }
+            }
+            // 每个目录只跨桥传输一次字幕列表，视频按目录连续返回。
+            if (!videos.isEmpty()) videos.get(0).put("subtitleNames", subtitles);
+            for (JSObject video : videos) files.put(video);
+        }
+        return files;
+    }
+
+    private final SubtitleLibrary library = new SubtitleLibrary();
+
+    @PluginMethod
+    public void libraryDirectory(PluginCall call) {
+        if ("remove".equals(call.getString("action"))) {
+            library.remove(getContext(), call.getString("id", ""));
+            call.resolve();
+            return;
+        }
+        startActivityForResult(call, createTreeIntent(false, Environment.DIRECTORY_DOCUMENTS), "handleLibraryTree");
+    }
+
+    @ActivityCallback
+    private void handleLibraryTree(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        Intent data = result.getData();
+        if (result.getResultCode() != Activity.RESULT_OK || data == null || data.getData() == null) {
+            call.resolve();
+            return;
+        }
+        try {
+            Uri tree = data.getData();
+            getContext().getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            library.add(getContext(), tree);
+            call.resolve();
+        } catch (Exception error) { call.reject("无法保留字幕库读取授权"); }
+    }
+
+    @PluginMethod
+    public void libraryQuery(PluginCall call) {
+        execute(() -> {
+            try {
+                NodeJSPlugin plugin = (NodeJSPlugin)getBridge().getPlugin("NodeJS").getInstance();
+                library.respond(getContext(), new NodeJS(plugin), call.getString("token", ""),
+                    call.getString("key", ""), call.getString("revision", ""));
+                call.resolve();
+            } catch (Exception error) { call.reject("内置字幕库服务不可用"); }
+        });
     }
 
     private static final String TAG = "SubtitleFinderNative";
@@ -147,7 +329,7 @@ public class SubtitleFinderNativePlugin extends Plugin {
 
         // 1.4 持久化目录读写授权
         Uri treeUri = data.getData();
-        persistTreePermission(data, treeUri);
+        boolean persisted = persistTreePermission(data, treeUri);
 
         // 1.5 返回目录标识
         DocumentFile directory = DocumentFile.fromTreeUri(getContext(), treeUri);
@@ -155,6 +337,7 @@ public class SubtitleFinderNativePlugin extends Plugin {
         response.put("selected", true);
         response.put("directory", treeUri.toString());
         response.put("label", resolveDirectoryLabel(directory, "已选目录"));
+        response.put("persisted", persisted);
         response.put("canWrite", directory != null && directory.canWrite());
         call.resolve(response);
         logger.info("处理字幕保存目录授权完成");
@@ -431,6 +614,8 @@ public class SubtitleFinderNativePlugin extends Plugin {
             JSObject seriesMetadata = mergeNfoMetadata(current.inheritedNfoMetadata, nfoFiles.get("tvshow.nfo"));
             JSObject directoryMetadata = mergeNfoMetadata(seriesMetadata, nfoFiles.get("movie.nfo"));
 
+            // 同目录视频连续返回，只在本段第一部视频传输字幕列表。
+            boolean firstInDirectory = true;
             // 4.5 收集子目录和视频文件
             for (DocumentFile child : children) {
                 if (child == null) continue;
@@ -459,7 +644,10 @@ public class SubtitleFinderNativePlugin extends Plugin {
                 item.put("targetDirectory", current.directory.getUri().toString());
                 item.put("query", buildVideoSearchQuery(name));
                 item.put("parentNames", toJSArray(current.parentNames));
-                item.put("subtitleNames", toJSArray(subtitleNames));
+                if (firstInDirectory) {
+                    item.put("subtitleNames", toJSArray(subtitleNames));
+                    firstInDirectory = false;
+                }
                 if (nfoMetadata != null) item.put("nfoMetadata", nfoMetadata);
                 JSObject embedded = inspectEmbeddedSubtitleTracks(child.getUri());
                 item.put("embeddedSubtitleStatus", embedded.getString("embeddedSubtitleStatus"));
@@ -918,7 +1106,7 @@ public class SubtitleFinderNativePlugin extends Plugin {
         return intent;
     }
 
-    private void persistTreePermission(Intent data, Uri treeUri) {
+    private boolean persistTreePermission(Intent data, Uri treeUri) {
         logger.info("开始持久化目录授权...");
 
         // 5.4 保存系统返回的目录授权
@@ -928,9 +1116,11 @@ public class SubtitleFinderNativePlugin extends Plugin {
             getContext().getContentResolver().takePersistableUriPermission(treeUri, flags);
         } catch (Exception error) {
             logger.error("持久化目录授权失败", error);
+            return false;
         }
 
         logger.info("持久化目录授权完成");
+        return (flags & Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0 && (flags & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0;
     }
 
     private void persistFilePermission(Intent data, Uri fileUri) {

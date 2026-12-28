@@ -34,6 +34,49 @@ test("SMI 含 HEAD、空行、多语言和换行时仅转换所选轨", () => {
 
 import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { runInNewContext } from "node:vm";
+
+test("手选批次按保存位置判断是否写入 115，仅同目录模式跟随视频", async () => {
+  const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
+  const rule = source.match(/function batchSavesTo115\([\s\S]*?\n\}/)[0];
+  const savesTo115 = runInNewContext("(" + rule + ")");
+  for (const remote115 of [true, false]) {
+    assert.equal(savesTo115({ mode: "video" }, { remote115 }), remote115);
+    assert.equal(savesTo115({ mode: "cloud" }, { remote115 }), true);
+    assert.equal(savesTo115({ mode: "fixed" }, { remote115 }), false);
+    assert.equal(savesTo115({ mode: "ask" }, { remote115 }), false);
+  }
+});
+
+test("手输片名无视频时，在线字幕单选与多选都启用本地内容去重", async () => {
+  const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
+  const entry = name => {
+    const start = source.indexOf("async function " + name + "(");
+    assert.ok(start >= 0);
+    return source.slice(start, source.indexOf("\n}", start) + 2);
+  };
+  const saved = [];
+  const result = { id: "a", source: "yify", fileName: "example.srt" };
+  const button = { getAttribute: () => "false" };
+  const noop = () => {};
+  const context = {
+    URLSearchParams, logger: { info: noop, error: assert.fail },
+    state: { results: [result], selectedId: "a", downloadUrl: "/api/download?id=a", downloadFileName: result.fileName },
+    nodes: { downloadButton: button, batchDownloadButton: button, language: { value: "en" }, resultSummary: {} },
+    window: { subtitleFinder: { saveSubtitle: async payload => {
+      saved.push(payload);
+      return { saved: true, duplicate: saved.length > 1, fileName: result.fileName };
+    } } },
+    selectedDownloads: () => [result], localDownloadVideo: () => null, buildPreferredSubtitleBaseName: () => "",
+    absoluteApiUrl: path => path, appliedOffsets: new Map(), isLibrary: () => false,
+    requireDownloadTarget: async () => ({ downloadDir: "chosen" }),
+    setDownloadButtonSaving: noop, setStatus: noop, showPreviewFeedback: noop, recordLocalSave: noop,
+  };
+  await runInNewContext(entry("downloadSubtitle") + "\n" + entry("downloadSelectedSubtitles") +
+    "\n(async()=>{ await downloadSubtitle(); await downloadSelectedSubtitles(); })()", context);
+  assert.deepEqual(saved.map(item => item.version), [1, 1]);
+  assert.match(context.nodes.resultSummary.textContent, /已存在 1 个/);
+});
 import path from "node:path";
 import os from "node:os";
 import { createHash, randomBytes } from "node:crypto";
@@ -46,11 +89,11 @@ test("仅排除确认空的 115 文件，缺失大小不等于空文件", async 
   const drive = new Drive115();
   drive.session = { id: "1" };
   const row = { fid: "12", cid: "13", n: "Film.srt" };
-  drive.allEntries = async () => [
+  drive.list = async () => ({ total: 3, offset: 0, nextOffset: null, entries: [
     decodeDriveEntry({ fid: "11", cid: "13", n: "Film.mp4" }),
     decodeDriveEntry(row),
     decodeDriveEntry({ ...row, fid: "14", s: "0", n: "Film.zh.srt" }),
-  ];
+  ] });
   const result = await drive.scanFolder("13", []);
   assert.deepEqual(result.files[0].existingSubtitles, ["Film.srt"]);
 });

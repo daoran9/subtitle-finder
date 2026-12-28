@@ -113,7 +113,7 @@ function globToRegExp(rule) {
    * 1) 支持星号、双星号和问号
    * 2) 让目录末尾双星号同时匹配目录自身和后代
    */
-  logger.info("开始编译扫描排除规则...", rule);
+  logger.info("开始编译扫描排除规则...");
 
   // 3.1 按字符构建正则，避免把 glob 元字符当成正则
   let pattern = "^";
@@ -148,7 +148,7 @@ function globToRegExp(rule) {
 
   // 3.2 路径匹配不区分大小写
   const result = new RegExp(`${pattern}$`, "i");
-  logger.info("编译扫描排除规则完成", result.source);
+  logger.info("编译扫描排除规则完成");
   return result;
 }
 

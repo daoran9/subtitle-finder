@@ -20,6 +20,7 @@
     error: (...args) => console.error("[SubtitleFinderMobile]", ...args),
   };
   let mobileServiceReady = false;
+  let vaultReady;
 
   /*
    * ================================================================================
@@ -34,6 +35,32 @@
   // 1.1 暴露保存、选目录和视频扫描接口
   win.subtitleFinder = {
     platform: "android",
+    async sourceSession() {
+      await vaultReady;
+      return (await getNativePlugin().sourceSession()).key;
+    },
+    async loginAv() { return (await getNativePlugin().loginAv()).id; },
+    async monitor(action, value) {
+      if (action === "choose") {
+        const folder = await this.selectDownloadDir();
+        if (!folder.selected) return null;
+        if (!folder.persisted || !folder.canWrite) throw new Error("请选择可长期读写的视频目录");
+        return { directory: folder.directory, label: folder.label };
+      }
+      const data = await getNativePlugin().folderMonitor({ action,
+        state: action === "save" ? JSON.stringify(value) : "",
+        parent: value?.targetDirectory || "",
+        relative: value?.relativePath?.split("/").slice(0, -1).join("/") || "",
+      });
+      if (action === "load") return JSON.parse(data.state);
+      return data.files;
+    },
+    async library(action, id) {
+      if (action === "add" || action === "remove") await getNativePlugin().libraryDirectory({ action, id });
+      const response = await fetch(win.subtitleFinderApiBase + "/api/library", { method: action === "status" ? "GET" : "POST" });
+      if (!response.ok) throw new Error("无法读取字幕库");
+      return response.json();
+    },
     async selectDownloadDir(videoPath = "") {
       logger.info("开始选择移动端保存目录...");
 
@@ -128,7 +155,7 @@
           const body = await response.json().catch(() => null);
           message = String((body && body.detail) || (body && body.error) || message);
         }
-        return { saved: false, error: message };
+        return { saved: false, error: message, subtitleFailure: true };
       }
 
       const responseFileName = parseDownloadFileName(response.headers.get("content-disposition") || "");
@@ -141,7 +168,7 @@
         downloadDir,
         targetDirectory,
         relativePath: payload.relativePath || "",
-        version: preferredBaseName ? payload.version || 1 : 0,
+        version: payload.version || (preferredBaseName ? 1 : 0),
         fileName,
         base64,
         mimeType: resolveMobileSubtitleMimeType(fileName),
@@ -190,6 +217,17 @@
     const url = event && event.args && event.args[0] && event.args[0].url || "http://127.0.0.1:8765/";
     logger.info("移动端 Node 服务启动完成", url);
     setMobileApiBase(url);
+  });
+
+  nodePlugin.addListener("subtitle-finder:av-stop", event => {
+    getNativePlugin().stopAvPage(event.args[0]).catch(() => {});
+  });
+  nodePlugin.addListener("subtitle-finder:av-page", event => {
+    getNativePlugin().avPage(event.args[0]).catch(() => {});
+  });
+
+  nodePlugin.addListener("subtitle-finder:library-query", event => {
+    getNativePlugin().libraryQuery(event.args[0]).catch(error => logger.error("字幕库读取失败", error));
   });
 
   // 2.3 轮询健康检查，避免错过启动事件
@@ -396,7 +434,7 @@
 
     // 8.1 保存 API 根地址和明确的就绪状态
     win.subtitleFinderApiBase = String(url || "http://127.0.0.1:8765/").replace(/\/+$/, "");
-    if (!mobileServiceReady) getNativePlugin()?.unlockDriveVault?.().catch(() => {});
+    if (!mobileServiceReady) vaultReady = getNativePlugin()?.unlockDriveVault?.().catch(() => {});
     mobileServiceReady = true;
 
     // 8.2 更新启动状态

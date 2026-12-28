@@ -4,6 +4,7 @@ import {
   analyzeMediaFile,
   compareMediaEntries,
   findExistingSubtitles,
+  resolveScanSubtitles,
 } from "../public/media-library.js";
 
 /*
@@ -143,3 +144,21 @@ test("扫描结果按缺失状态和集号排序", () => {
 });
 
 console.info("[MediaLibraryTest] 媒体文件名、字幕判断和排序测试已注册完成");
+
+test("Season 目录中的 EP01 使用剧名和季集，独立番号仍保留", () => {
+  const parentNames = ["Season 01", "Daria", "Collection"];
+  assert.equal(analyzeMediaFile("EP01.mp4", { parentNames }).query, "Daria S01E01");
+  assert.equal(analyzeMediaFile("EP01.mp4").catalogKey, "EP01");
+});
+
+test("Android 同目录多集共用字幕清单，换目录隔离且批次重载不丢状态", () => {
+  const files = resolveScanSubtitles([
+    { name: "01.mkv", targetDirectory: "a", parentNames: ["Season 01", "Daria"], subtitleNames: ["02.srt", "02.v2.srt"] },
+    { name: "02.mkv", targetDirectory: "a", parentNames: ["Season 01", "Daria"] },
+    { name: "02.mkv", targetDirectory: "b", parentNames: ["Season 02", "Daria"], subtitleNames: [] },
+    { name: "03.mkv", existingSubtitles: ["03.srt"] },
+  ]);
+  assert.deepEqual(files.map(f => f.existingSubtitles), [[], ["02.srt", "02.v2.srt"], [], ["03.srt"]]);
+  assert.equal(files.some(f => "subtitleNames" in f), false);
+  assert.deepEqual(resolveScanSubtitles(files), files);
+});

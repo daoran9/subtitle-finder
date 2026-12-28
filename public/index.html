@@ -19,16 +19,16 @@
             <div class="brand-mark" aria-hidden="true">S</div>
             <div>
               <h1>字幕检索台</h1>
-              <p>建议精准搜索<span id="appVersion"></span></p>
+              <p><span id="appVersion"></span></p>
               <div class="update-notice" role="status"><a id="updateLink" rel="noreferrer" hidden></a></div>
             </div>
           </div>
 
           <form id="searchForm" class="search-form">
-            <label for="queryInput">搜索字段</label>
+            <label for="queryInput" hidden>片名、番号或文件名</label>
             <div class="input-stack">
               <div class="input-shell">
-                <input id="queryInput" name="q" autocomplete="off" />
+                <input placeholder="片名或番号" id="queryInput" name="q" autocomplete="off" />
                 <button
                   id="clearQueryButton"
                   class="ghost-icon-button"
@@ -50,6 +50,8 @@
                 字幕源
                 <select id="sourceSelect" name="source">
                   <option value="all">综合搜索</option>
+                  <option value="local">本地字幕库</option>
+                  <option value="drive115">115 字幕库</option>
                   <option value="thunder">迅雷字幕</option>
                   <option value="shooter">射手网指纹（本地或 115 视频）</option>
                   <option value="thunder-fingerprint">迅雷指纹（本地或 115 视频）</option>
@@ -74,7 +76,7 @@
                   <option value="ja">日文</option>
                 </select>
               </label>
-              <label class="full-field">
+              <label class="full-field" id="tokenField">
                 ASSRT Token（可选）
                 <input id="assrtTokenInput" type="password" autocomplete="off" spellcheck="false" />
               </label>
@@ -91,25 +93,86 @@
 
           <div class="video-block">
             <div class="section-title">
-              <span>视频文件</span>
+              <span>视频</span>
               <div class="section-actions">
                 <button id="selectVideoButton" type="button">单个</button>
                 <button id="scanVideoButton" type="button">文件夹</button>
                 <button id="drive115Button" type="button">115</button>
               </div>
             </div>
-            <details class="scan-range"><summary>本地扫描范围 · 每批最多 500 部</summary>
-              <label>从 <input type="number" id="localStart" min="1" max="99999999" value="1"></label>
-              <label>到 <input type="number" id="localEnd" min="1" placeholder="自动"></label>
-              <button id="nextRange" type="button">下一段</button>
-              <p class="muted">按排除规则过滤后的扫描顺序计数。设好范围后点「文件夹」。</p>
-            </details>
+            <div class="rail-tools" aria-label="视频与字幕工具">
+              <button type="button" aria-controls="libraries" aria-expanded="false">字幕库</button>
+              <button type="button" aria-controls="destination" aria-expanded="false">保存位置</button>
+              <button type="button" aria-controls="monitoring" aria-expanded="false">自动监测</button>
+              <button type="button" aria-controls="range" aria-expanded="false">扫描范围</button>
+            </div>
+            <div id="libraries" class="tool-pane" hidden>
+              <section id="libraryPanel" hidden>
+                <h3 id="librarySummary">本地字幕库</h3>
+                <div class="section-actions">
+                  <button type="button" id="libraryAdd">添加目录</button>
+                  <button type="button" id="libraryRefresh">刷新索引</button>
+                </div>
+                <p id="libraryStatus" class="muted" role="status"></p>
+                <div id="libraryRoots"></div>
+              </section>
+
+              <section id="driveLibraryPanel">
+                <h3 id="driveLibrarySummary">115 字幕库</h3>
+                <button type="button" id="driveLibraryBrowse">选择 115 文件夹</button>
+                <div id="driveLibraryList"></div>
+                <div id="driveLibraryStatus" role="status"></div>
+              </section>
+            </div>
+            <div id="libraryNotice" class="muted" role="status" hidden></div>
+            <div id="destination" class="tool-pane" hidden>
+              <div id="outputSettings" hidden>
+                <div class="section-title">
+                  <select id="outputMode" aria-label="下载与批量保存位置">
+                    <option value="video">视频同目录</option>
+                    <option value="fixed">固定本地目录</option>
+                    <option value="ask">每次选择本地目录</option>
+                  </select>
+                  <button id="outputPick" type="button" hidden>更换</button>
+                </div>
+                <p id="outputLabel" class="muted" hidden></p>
+              </div>
+            </div>
+            <div id="monitoring" class="tool-pane" hidden>
+              <section id="monitorPanel" hidden>
+                <h3 id="monitorSummary"></h3>
+                <p id="monitorInfo" class="muted"></p>
+                <p id="monitorStatus" role="status"></p>
+                <div class="section-actions">
+                  <button type="button" id="monitorToggle" hidden>暂停</button>
+                  <button type="button" id="monitorCheck" hidden>立即检查</button>
+                  <button type="button" id="monitorRemove" hidden>移除</button>
+                </div>
+                <div class="section-actions">
+                  <label>每 <input type="number" id="monitorInterval" min="1" max="1440" required inputmode="numeric"> 分钟复查</label>
+                  <button type="button" id="monitorApply" hidden>应用</button>
+                </div>
+                <label class="source-field">新监测来源<select id="monitorSource"><option value="all">综合搜索</option><option value="local">本地字幕库</option><option value="drive115">115 字幕库</option></select></label>
+                <div class="section-actions">
+                  <button type="button" id="monitorChoose">选择本地目录</button>
+                  <button type="button" id="monitorCloud">选择 115 目录</button>
+                </div>
+              </section>
+            </div>
+            <div id="range" class="tool-pane" hidden>
+              <section class="scan-range"><h3>本地 · 最多 500 部</h3>
+                <label>从 <input type="number" id="localStart" min="1" max="99999999" value="1"></label>
+                <label>到 <input type="number" id="localEnd" min="1" placeholder="自动"></label>
+                <button id="nextRange" type="button">下一段</button>
+              </section>
+            </div>
             <div id="videoScanMeta" class="video-scan-meta" hidden>
               <span id="videoScanSummary"></span>
-              <label>
-                <input id="missingOnlyToggle" type="checkbox" checked />
-                仅缺字幕
-              </label>
+              <select id="videoSubtitleFilter" aria-label="按字幕状态筛选视频">
+                <option value="missing">仅缺字幕</option>
+                <option value="all">全部视频</option>
+                <option value="existing">已有字幕</option>
+              </select>
             </div>
             <div id="videoList" class="video-list">
               <span class="muted">未选择</span>
@@ -121,18 +184,10 @@
             </div>
             <button id="restoreBatchButton" class="secondary-button" type="button" hidden>恢复上一批</button>
             <div id="batchPanel" class="batch-panel" hidden>
-              <div class="batch-settings">
-                <label>
-                  并发
-                  <select id="batchConcurrencySelect">
-                    <option value="1">1</option>
-                    <option value="2">2</option>
-                    <option value="3">3</option>
-                  </select>
-                </label>
-              </div>
+              <label class="batch-include" id="useCloudLabel" hidden><input type="checkbox" id="useCloudOutput" /> 批量存到指定 115 目录</label>
               <p id="cloudBatchNaming" class="muted" hidden></p>
-              <div class="batch-settings">
+              <div class="batch-settings batch-main">
+                <label>批量来源<select id="batchSource"><option value="all">综合搜索</option><option value="local">本地字幕库</option><option value="drive115">115 字幕库</option></select></label>
                 <label>
                   匹配方式
                   <select id="batchModeSelect">
@@ -154,6 +209,17 @@
               <label id="batchIncludeLabel" class="batch-include" hidden>
                 <input id="batchIncludeExisting" type="checkbox" /> 包含已有字幕的视频
               </label>
+              <details class="batch-extra"><summary>批量选项与筛选</summary>
+              <div class="batch-settings">
+                <label>
+                  并发
+                  <select id="batchConcurrencySelect">
+                    <option value="1">1</option>
+                    <option value="2">2</option>
+                    <option value="3">3</option>
+                  </select>
+                </label>
+              </div>
               <div class="batch-settings batch-filter">
                 <label>跳过
                   <select id="skipPolicy"><option value="any">已有字幕</option><option value="external">已有外挂字幕</option><option value="chinese">明确标注中文</option></select>
@@ -163,6 +229,7 @@
                 </label>
                 <button id="exportMissing" type="button">导出缺字幕清单</button>
               </div>
+              </details>
               <div class="batch-actions">
                 <button id="startBatchButton" type="button">查找候选</button>
                 <button id="pauseBatchButton" type="button" disabled>暂停</button>
@@ -186,12 +253,20 @@
             </div>
             <div class="results-actions">
               <button id="batchDownloadButton" type="button" aria-disabled="true">批量下载</button>
+              <button id="saveSelected115Button" type="button" hidden>存所选到 115</button>
               <div id="statusBadge" class="status-badge">就绪</div>
               <button id="settingsButton" type="button" class="icon-button" aria-label="设置" title="设置" hidden>⚙</button>
               <button id="aboutButton" type="button" class="icon-button" aria-label="关于" title="关于">ⓘ</button>
             </div>
           </header>
 
+          <div id="cloudSaveSummary" class="preview-feedback" role="status" hidden></div>
+          <div id="avChallenge" class="preview-feedback" data-tone="warn" role="status" hidden>
+            AVSubtitles 搜索需要网站验证 <button type="button" data-av-retry>验证并继续</button>
+          </div>
+          <div id="yifyChallenge" class="preview-feedback" data-tone="warn" role="status" hidden>
+            YIFY 需要网站验证 <button type="button" data-yify-retry>验证并继续</button>
+          </div>
           <div id="sourceStats" class="source-stats" hidden></div>
 
           <div class="table-wrap">
@@ -207,11 +282,7 @@
                   <th>下载</th>
                 </tr>
               </thead>
-              <tbody id="resultsBody">
-                <tr class="empty-row">
-                  <td colspan="5">输入字段后开始搜索。</td>
-                </tr>
-              </tbody>
+              <tbody id="resultsBody"></tbody>
             </table>
           </div>
         </section>
@@ -241,11 +312,18 @@
             </div>
           </header>
 
-          <div id="syncOptions" hidden>
-            <button type="button" id="pinReference">用当前预览作参考</button>
-            <button type="button" id="clearReference" hidden>清除参考</button>
-            <span id="referenceLabel"></span>
-            <label id="cloudTraffic" hidden>115 快速校时上限 <input type="number" id="syncBudget" min="16" max="2048" value="500" style="width:5em"> MiB · 另存本地</label>
+          <div class="preview-tools">
+            <div id="libraryTiming" hidden>
+              <label>偏移（毫秒）<input id="libraryOffset" type="number" min="-3600000" max="3600000" step="100" value="0" /></label>
+              <button type="button" id="applyOffset">预览偏移</button>
+              <span class="muted">正数延后，负数提前，仅作用于当前字幕副本</span>
+            </div>
+            <div id="syncOptions" hidden>
+              <button type="button" id="pinReference">用当前预览作参考</button>
+              <button type="button" id="clearReference" hidden>清除参考</button>
+              <span id="referenceLabel"></span>
+              <label id="cloudTraffic" hidden>115 快速校时上限 <input type="number" id="syncBudget" min="16" max="2048" value="500" style="width:5em"> MiB · 另存本地</label>
+            </div>
           </div>
           <div id="syncProgress" class="sync-progress" aria-live="polite" hidden>
             <progress max="100" value="0"></progress>
@@ -256,6 +334,7 @@
           <div id="previewFeedback" class="preview-feedback" role="status" aria-live="polite" hidden></div>
           <div id="drive115Target" class="drive115-target" hidden>
             <div class="drive115-destination"><span id="drive115TargetPath"></span><strong id="drive115TargetName"></strong></div>
+            <button id="drive115ResetOutput" type="button" hidden>取消另选目录</button>
             <button id="drive115Clear" type="button">取消 115 目标</button>
           </div>
 
@@ -269,6 +348,7 @@
         <header class="about-header">
           <div>
             <h2 id="batchReviewTitle">按视频选择字幕</h2>
+            <p id="reviewOutput" class="muted"></p>
             <p id="batchReviewProgress" aria-live="polite"></p>
           </div>
           <button id="closeBatchReview" class="batch-review-secondary" type="button">关闭</button>
@@ -295,8 +375,9 @@
               <input type="password" id="driveCookie" autocomplete="off" aria-label="115 Cookie" placeholder="粘贴本人的 115 Cookie" />
               <button type="button" id="driveCookieLogin">验证并登录</button>
             </details>
+            <button type="button" id="driveRetry" hidden>重试恢复登录</button>
             <button type="button" id="driveForget" hidden>清除已保存的登录</button>
-            <p class="muted">同一登录端可能影响该端已有登录。未勾选时仅本次运行有效。</p>
+            <p class="muted">同一登录端可能影响该端已有登录。未勾选时仅本次运行有效，登录成功会清除之前记住的登录。</p>
             <p class="muted">扫码确认页可能显示“iPhone 网页端”等名称；登录成功后会核对并显示实际登录端。</p>
             <img id="drive115Qr" width="220" height="220" alt="115 登录二维码" hidden />
           </div>
@@ -320,12 +401,25 @@
               </select>
             </div>
             <form id="drive115ScanForm" class="drive115-controls drive115-scan" aria-labelledby="drive115ScanLabel">
-              <span id="drive115ScanLabel">范围留空扫描全部</span>
-              <input id="drive115ScanStart" type="number" min="1" step="1" placeholder="起点" aria-label="起始视频位置" />
+              <span id="drive115ScanLabel">视频范围</span>
+              <input id="drive115ScanStart" type="number" min="1" step="1" placeholder="开始" aria-label="起始视频位置" />
               <span aria-hidden="true">–</span>
-              <input id="drive115ScanEnd" type="number" min="1" step="1" placeholder="终点" aria-label="结束视频位置" />
+              <input id="drive115ScanEnd" type="number" min="1" step="1" placeholder="末尾" aria-label="结束视频位置" />
               <button id="drive115SelectFolder" type="submit" disabled>扫描当前文件夹</button>
+              <button id="drive115Pause" type="button" hidden>暂停扫描</button>
+              <select id="drive115Ranges" aria-label="选择扫描断点" hidden></select>
+              <button id="drive115Resume" type="button" hidden>继续扫描</button>
             </form>
+            <div class="drive115-controls folder-actions">
+              <button id="drive115Monitor" type="button" class="secondary-button" disabled>监测此目录</button>
+              <button id="drive115LibraryAdd" type="button" class="secondary-button" disabled>添加到字幕库</button>
+              <button id="drive115Output" type="button" class="secondary-button" disabled>将字幕保存到这里</button>
+              <div id="driveLibraryProgress" role="status"></div>
+            </div>
+            <p id="drive115SaveLocation" class="muted" hidden></p>
+            <p id="drive115Progress" class="muted" role="status" hidden></p>
+            <label class="drive115-controls batch-include"><input id="drive115MediaOnly" type="checkbox" checked /> 本页只显示文件夹、视频和字幕</label>
+            <p id="drive115FilteredEmpty" class="muted" hidden>本页没有视频、字幕或文件夹，可翻页或取消筛选。</p>
             <div id="drive115Files" class="drive115-files" aria-label="115 文件列表"></div>
             <div class="drive115-pagination">
               <button id="drive115Previous" type="button" disabled>上一页</button><span id="drive115Page"></span>
@@ -391,6 +485,29 @@
         </header>
 
         <div class="about-body settings-body">
+          <details id="sourceAccounts" hidden>
+            <summary>字幕源账号</summary>
+            <div class="account-row">
+              <strong>AVSubtitles</strong><span id="avStatus"></span>
+              <button type="button" data-account="login">登录</button>
+              <button type="button" data-account="verify">网站验证</button>
+              <button type="button" data-account="logout" hidden>退出</button>
+            </div>
+            <label><input id="rememberAv" type="checkbox"> 记住会话</label>
+            <div class="account-row">
+              <strong>Addic7ed</strong><span id="addicStatus"></span>
+              <button type="button" data-account="addicLogin">登录</button>
+              <button type="button" data-account="addicLogout" hidden>退出</button>
+            </div>
+            <label><input id="rememberAddic" type="checkbox" checked> 记住会话</label>
+            <div id="tokenSlot"></div>
+            <div class="account-row">
+              <label><input id="rememberToken" type="checkbox"> 记住 Token</label>
+              <button type="button" data-account="check">验证并使用</button>
+              <button type="button" data-account="forget" hidden>移除</button>
+            </div>
+            <div role="status" id="accountStatus"></div>
+          </details>
           <label class="settings-field">
             <span>字幕命名（本地和 115）</span>
             <select id="namingPresetSelect">
