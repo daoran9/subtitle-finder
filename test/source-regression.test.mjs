@@ -138,6 +138,28 @@ test("SubHD 使用内置地址且设置按平台划分", async () => {
   assert.doesNotMatch(html, /SubHD 地址|恢复默认/);
 });
 
+test("设置分类与内容逐一对应，组合管理和账号入口集中在字幕源页", async () => {
+  const html = await readFile(new URL("../public/index.html", import.meta.url), "utf8");
+  const tabs = [...html.matchAll(/<button [^>]*role="tab"[^>]*aria-controls="([^"]+)"[^>]*>([^<]+)</g)];
+  assert.deepEqual(tabs.map(match => match[2]), ["常规", "字幕源", "字幕处理", "视频扫描"]);
+  const controls = [
+    ["namingPresetSelect", "contextMenuSetting"],
+    ["groupNew", "groupList", "sourceAccounts", "avAccount", "addicAccount", "assrtAccount"],
+    ["autoConvertChinese", "preferredChineseSelect", "customDictionaryInput", "minSubtitleSizeInput",
+      "subtitleExclusionKeywordsInput", "subtitleSaveFilterEnabled", "subtitleSaveFilterKeywords"],
+    ["scanVideoExclusionRulesInput", "scanFolderExclusionRulesInput"],
+  ];
+  const panels = html.split('<section role="tabpanel"').slice(1);
+  assert.equal(panels.length, tabs.length);
+  for (const [index, panel] of panels.entries()) {
+    assert.ok(panel.includes('id="' + tabs[index][1] + '"'));
+    for (const id of controls[index]) {
+      assert.ok(panel.includes('id="' + id + '"'), id);
+      assert.equal(html.split('id="' + id + '"').length, 2, id);
+    }
+  }
+});
+
 logger.info("验证字幕源没有丢失完成");
 
 /*

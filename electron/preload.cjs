@@ -49,7 +49,7 @@ contextBridge.exposeInMainWorld("subtitleFinder", {
   selectVideoFile: () => ipcRenderer.invoke("subtitle:select-video-file"),
   inspectVideo: (payload) => ipcRenderer.invoke("subtitle:inspect-video", payload),
   saveSubtitle: (payload) => ipcRenderer.invoke("subtitle:save", payload),
-  saveSyncedCopy: (id, destination) => ipcRenderer.invoke("subtitle:save-synced-copy", id, destination),
+  saveSyncedCopy: (id, destination, retryKey) => ipcRenderer.invoke("subtitle:save-synced-copy", id, destination, retryKey),
   syncSubtitle: (payload) => ipcRenderer.invoke("subtitle:start-sync", payload),
   cancelSubtitleSync: (payload) => ipcRenderer.invoke("subtitle:cancel-sync", payload),
   getContextMenuState: () => ipcRenderer.invoke("subtitle:get-context-menu-state"),

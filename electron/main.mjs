@@ -878,12 +878,13 @@ logger.info("开始绑定 Windows 右键菜单接口...");
 
 // 4.9.1 返回右键菜单状态
 ipcMain.handle("subtitle:get-context-menu-state", async () => {
-  if (process.platform !== "win32") return { supported: false, enabled: false };
+  if (process.platform !== "win32" || IS_TEST_BUILD) return { supported: false, enabled: false };
   return { supported: true, enabled: await isContextMenuRegistered() };
 });
 
 // 4.9.2 注册或移除右键菜单
 ipcMain.handle("subtitle:set-context-menu-state", async (_event, payload = {}) => {
+  if (IS_TEST_BUILD) return { ok: false, enabled: false, error: "测试版不修改 Windows 右键菜单" };
   if (process.platform !== "win32") return { ok: false, enabled: false, error: "当前系统不支持 Windows 右键菜单" };
   try {
     const enabled = Boolean(payload.enabled);
@@ -1038,17 +1039,20 @@ function rememberSyncedCopy(job, buffer) {
   return { copyName: job.finalFileName, videoId: job.target.id };
 }
 
-ipcMain.handle("subtitle:save-synced-copy", async (event, id, destination) => {
+ipcMain.handle("subtitle:save-synced-copy", async (event, id, destination, retryKey) => {
   const copy = lastSyncedCopy;
   const drive = runtimeService.drive115;
   if (!copy || copy.jobId !== id || copy.sender !== event.sender || copy.session !== drive.session?.identity) {
     return { error: "校时结果或账号已变化，请重新校时" };
   }
   try {
-    const result = await drive.save(copy.target, { fileName: copy.fileName, buffer: copy.buffer }, false, copy.target.accountId, destination);
+    const result = await drive.save(copy.target, { fileName: copy.fileName, buffer: copy.buffer }, false, copy.target.accountId, destination, "", { syncedCopy: true }, retryKey);
     if (lastSyncedCopy === copy) lastSyncedCopy = null;
     return result;
-  } catch (error) { return { error: error.message }; }
+  } catch (error) {
+    return { error: error.message, writeUnknown: error.writeUnknown, pendingKey: error.pendingKey,
+      retryAt: error.retryAt, upstreamStatus: error.httpStatus };
+  }
 });
 
 async function finishCloudSync(job, tools, payload) {

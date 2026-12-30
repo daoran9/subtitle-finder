@@ -171,7 +171,7 @@ export class FolderMonitor {
           }
         } catch (error) {
           if (item.status === "writing") {
-            item.status = error.subtitleFailure ? "retry" : "unknown";
+            item.status = error.subtitleFailure || error.notSubmitted ? "retry" : "unknown";
             if (item.status === "unknown") state.enabled = false;
           } else if (!ready()) break;
           else item.status = "retry";

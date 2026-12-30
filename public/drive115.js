@@ -1,3 +1,4 @@
+import { uploadRecovery } from "./upload-recovery.js";
 import { analyzeMediaFile, formatMediaDuration, SUBTITLE_EXTENSIONS } from "./media-library.js";
 
 const SORT_ORDERS = {
@@ -6,7 +7,7 @@ const SORT_ORDERS = {
   updated: { asc: "updated-asc", desc: "updated-desc" },
 };
 
-export function initDrive115({ apiUrl, getLanguage, onSelect, onSubtitle, onSave, onTargetChange, onOutputChange, onMonitor, localVideo, onFolder, getSubtitle, shouldMatchVideoName, namingPreset, targetBaseName, selectedDownloads, onClear, onAccountLost }) {
+export function initDrive115({ apiUrl, onRecovered, getLanguage, onSelect, onSubtitle, onSave, onTargetChange, onOutputChange, onMonitor, localVideo, onFolder, getSubtitle, shouldMatchVideoName, namingPreset, targetBaseName, selectedDownloads, onClear, onAccountLost }) {
   const modal = document.querySelector("#drive115Modal");
   const dialog = modal.querySelector("[role=dialog]");
   const message = document.querySelector("#drive115Message");
@@ -76,7 +77,7 @@ export function initDrive115({ apiUrl, getLanguage, onSelect, onSubtitle, onSave
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal,
     });
     const data = await response.json();
-    if (!response.ok) throw Object.assign(new Error(data.error || "115 操作失败"), { upstreamStatus: data.upstreamStatus, transient: data.transient, writeUnknown: data.writeUnknown, subtitleFailure: Boolean(data.failureKind), progress: data.progress, retryAt: data.retryAt });
+    if (!response.ok) throw Object.assign(new Error(data.error || "115 操作失败"), { upstreamStatus: data.upstreamStatus, transient: data.transient, notSubmitted: data.notSubmitted, writeUnknown: data.writeUnknown, pendingKey: data.pendingKey, subtitleFailure: Boolean(data.failureKind), progress: data.progress, retryAt: data.retryAt });
     return data;
   }
 
@@ -125,14 +126,36 @@ export function initDrive115({ apiUrl, getLanguage, onSelect, onSubtitle, onSave
     render();
     onTargetChange();
   }
-  function saveSubtitle(item, subtitle, destination, localName) {
-    return api("save", {
-      video: item && { id: item.id, parentId: item.parentId, name: item.name, sha1: item.sha1 },
-      accountId: item?.accountId || destination?.accountId, destination, localName,
-      resultId: subtitle.id, language: subtitle.language, conversion: subtitle.conversion, offset: subtitle.offset,
-      namingPreset: subtitle.namingPreset || namingPreset(),
-      matchVideoName: subtitle.matchVideoName ?? shouldMatchVideoName(),
-    });
+  const recovery = uploadRecovery(api, async (id, parentId) => {
+    await open();
+    if (id !== account?.id) return;
+    clearSearch();
+    await loadFiles(0, parentId === "0" ? rootPath : [...rootPath, { id: parentId, name: "目标目录" }], 0, true);
+  }, onRecovered);
+
+  async function saveSubtitle(item, subtitle, destination, localName) {
+    const id = item?.accountId || destination?.accountId;
+    const retryKey = subtitle.monitor ? undefined : recovery.retryFor(id, destination?.id ?? item?.parentId);
+    try {
+      const result = await api("save", {
+        retryKey, taskId: subtitle.taskId, monitor: subtitle.monitor, automatic: subtitle.automatic,
+        expectedHash: subtitle.expectedHash,
+        video: item && { id: item.id, parentId: item.parentId, name: item.name, sha1: item.sha1 },
+        accountId: id, destination, localName,
+        resultId: subtitle.id, language: subtitle.language, conversion: subtitle.conversion, offset: subtitle.offset,
+        namingPreset: subtitle.namingPreset || namingPreset(),
+        matchVideoName: subtitle.matchVideoName ?? shouldMatchVideoName(),
+      });
+      if (retryKey) void recovery.refresh();
+      return result;
+    } catch (error) {
+      if (error.writeUnknown) recovery.failed(error, id);
+      else if (!error.subtitleFailure) {
+        if (error instanceof TypeError || error instanceof SyntaxError) error.writeUnknown = true;
+        void recovery.refresh(true);
+      }
+      throw error;
+    }
   }
   function cancelPolling() { generation += 1; clearTimeout(timer); qr.hidden = true; qr.removeAttribute("src"); }
   function cancelReads() {
@@ -239,6 +262,7 @@ export function initDrive115({ apiUrl, getLanguage, onSelect, onSubtitle, onSave
   }
 
   function renderAccount() {
+    void recovery.refresh();
     void updateLibrary();
     if (output && output.accountId !== account?.id) changeOutput(null);
     const loginLabel = account && [...appSelect.options].find((option) => option.value === account.app)?.textContent;
@@ -672,7 +696,7 @@ export function initDrive115({ apiUrl, getLanguage, onSelect, onSubtitle, onSave
   });
   render();
   return { get output() { return output; }, get video() { return video; }, render, clearTarget, selectTarget, saveSubtitle,
-    restoreLibrary, refreshLibrary: () => updateLibrary(), library: () => api("library"),
+    recovery, restoreLibrary, refreshLibrary: () => updateLibrary(), library: () => api("library"),
     get busy() { return libraryBusy || !modal.hidden || Boolean(scanning || saving); },
     monitor: (config, video, signal) => api("monitor", { root: config.root, rules: config.rules, parentId: video?.parentId }, signal),
     fingerprint: ({ id, name, parentId, sha1, accountId }) => api("fingerprint", { item: { id, name, parentId, sha1, accountId } }),

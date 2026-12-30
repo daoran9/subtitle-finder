@@ -301,6 +301,90 @@ test("上传超时或读回内容不符时报告结果不明，不自动或重�
   }
 });
 
+test("响应丢失后重启仍保护目标，目录延迟时只读核对，无法跨账号恢复", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "sf-pending-"));
+  try {
+    const f = memoryFolder();
+    await f.login();
+    const connect = () => {
+      const drive = new Drive115(async (url, options) => {
+        const response = await f.drive.fetcher(url, options);
+        if (url.includes(".aliyuncs.com")) throw Error("connection lost");
+        return response;
+      }, null, { dataDir, intervalMs: 0 });
+      drive.session = f.drive.session;
+      return drive;
+    };
+    const first = connect();
+    await assert.rejects(first.save(video, payload), error => error.writeUnknown && !!error.pendingKey);
+    const drive = connect();
+    const [{ key }] = drive.writes.list(drive.session);
+    assert.deepEqual(drive.writes.list({ id: "999" }), []);
+    await assert.rejects(drive.verifyWrite(key, "999"), /账号/);
+    await assert.rejects(drive.save(video, payload), error => error.writeUnknown && error.pendingKey === key);
+    const file = f.rows.pop();
+    assert.deepEqual(await drive.verifyWrite(key, "123"), { missing: true });
+    f.rows.push({ ...file, sha: "F".repeat(40) });
+    await assert.rejects(drive.verifyWrite(key, "123"), /不符/);
+    f.rows.pop();
+    f.rows.push(file);
+    assert.equal((await drive.verifyWrite(key, "123")).fileName, file.n);
+    assert.equal(connect().writes.list(drive.session).length, 0);
+    assert.equal((await drive.save(video, payload)).duplicate, true);
+    assert.equal(f.uploads.length, 1);
+    assert.doesNotMatch(await readFile(path.join(dataDir, "drive115-pending.json"), "utf8"), /cookie|测试字幕/i);
+  } finally { await rm(dataDir, { recursive: true, force: true }); }
+});
+
+test("115 核对未找到时只有明确指定原记录才能重传，其他内容和重名不得复用授权", async () => {
+  const { drive, login, fetcher } = fixture();
+  await login();
+  drive.fetcher = (url, options) => url.includes(".aliyuncs.com") ? { ok: false, status: 403 } : fetcher(url, options);
+  await assert.rejects(drive.save(video, payload), error => error.httpStatus === 403 && error.writeUnknown);
+  const [{ key }] = drive.writes.list(drive.session);
+  await assert.rejects(drive.save(video, payload, true, "123", null, "", {}, key), /结果不明/);
+  assert.ok((await drive.verifyWrite(key, "123")).missing);
+  drive.fetcher = fetcher;
+  await assert.rejects(drive.save(video, { ...payload, buffer: Buffer.from("different") }, true, "123", null, "", {}, key), /结果不明/);
+  await assert.rejects(drive.save(video, payload), /结果不明/);
+  assert.ok((await drive.save(video, payload, true, "123", null, "", {}, key)).saved);
+  assert.deepEqual(drive.writes.list(drive.session), []);
+});
+
+test("115 明确允许重传后，上传前网络失败不消耗本次许可", async () => {
+  const { drive, login, fetcher, calls } = fixture();
+  await login();
+  drive.fetcher = (url, options) => url.includes(".aliyuncs.com") ? { ok: false, status: 403 } : fetcher(url, options);
+  await assert.rejects(drive.save(video, payload), error => error.writeUnknown);
+  const [{ key }] = drive.writes.list(drive.session);
+  assert.ok((await drive.verifyWrite(key, "123")).missing);
+  const retry = () => drive.save(video, payload, true, "123", null, "", {}, key);
+  drive.fetcher = (url, options) => url.includes("uplb.115.com") ? { ok: false, status: 403 } : fetcher(url, options);
+  await assert.rejects(retry(), error => !error.writeUnknown);
+  await assert.rejects(drive.save(video, payload), error => error.writeUnknown);
+  drive.fetcher = fetcher;
+  assert.ok((await retry()).saved);
+  assert.equal(calls.filter(call => call.url.hostname.endsWith(".aliyuncs.com")).length, 1);
+});
+
+test("115 发送后 405 和 429 在等待期内不重发也不复查目录", async () => {
+  for (const status of [405, 429]) {
+    const { drive, login, fetcher } = fixture();
+    await login();
+    let requests = 0;
+    drive.fetcher = (url, options) => {
+      requests++;
+      return url.includes(".aliyuncs.com") ? new Response("", { status }) : fetcher(url, options);
+    };
+    await assert.rejects(drive.save(video, payload), error => error.writeUnknown && error.retryAt > Date.now());
+    const [{ key }] = drive.writes.list(drive.session);
+    const count = requests;
+    await assert.rejects(drive.verifyWrite(key, "123"), error => error.retryAt > Date.now());
+    await assert.rejects(drive.save(video, payload), /结果不明/);
+    assert.equal(requests, count);
+  }
+});
+
 test("不完整目录及失去精度的文件 ID 不能成为上传依据", async () => {
   assert.throws(() => decodeDriveEntry({ ...videoRow, fid: Number.MAX_SAFE_INTEGER + 1 }), /不完整/);
   const { drive, login, fetcher, calls } = fixture(); await login();
@@ -754,6 +838,51 @@ test("115 扫描 → 本地库匹配、简繁和偏移 → 分次保存、多选
   assert.deepEqual((await scan()).existingSubtitles, uploads.map(item => item.name));
   assert.equal(uploads.length, 3);
   assert.equal(await readFile(file, "utf8"), original);
+});
+
+test("115 上传接口响应丢失，跨请求核对原批次且不重传", async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "sf-verify-"));
+  const f = memoryFolder();
+  await f.login();
+  const service = await startServer({ port: 0, dataDir, drive115Fetch: async (url, options) => {
+    const response = await f.drive.fetcher(url, options);
+    if (url.includes(".aliyuncs.com")) throw Error("lost");
+    return response;
+  } });
+  t.after(async () => {
+    service.library.close();
+    service.server.closeAllConnections();
+    await new Promise(resolve => service.server.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  service.drive115.session = f.drive.session;
+  service.drive115.directory.intervalMs = 0;
+  const root = path.join(dataDir, "library");
+  await mkdir(root);
+  await writeFile(path.join(root, "JAC-090.srt"), "1\n00:00:00,000 --> 00:00:03,000\n" + "测试".repeat(4200));
+  await service.library.refresh({ add: [root] });
+  const call = async (route, body) => (await fetch(service.url + "/api/" + route, body && {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  })).json();
+  const [{ id }] = (await call("search?q=JAC-090&source=group:local")).results;
+  const { contentHash } = await call("preview?batch=1&id=" + id);
+  const request = { video, accountId: "123", taskId: "test-task", automatic: true, resultId: id, expectedHash: contentHash };
+  assert.equal((await call("drive115/save", { ...request, expectedHash: "different" })).failureKind, "changed");
+  assert.equal(f.uploads.length, 0);
+  const error = await call("drive115/save", request);
+  assert.equal(error.writeUnknown, true);
+  assert.equal((await call("drive115/save", request)).pendingKey, error.pendingKey);
+  const { accountId, rows } = await call("drive115/pending");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].key, error.pendingKey);
+  const saved = await call("drive115/verify", { accountId, key: error.pendingKey });
+  assert.equal(saved.saved, true);
+  assert.equal(saved.context.taskId, request.taskId);
+  assert.equal(saved.context.contentHash, contentHash);
+  assert.equal(saved.context.resultId, id);
+  assert.equal(saved.context.automatic, true);
+  assert.equal((await call("drive115/pending")).rows.length, 0);
+  assert.equal(f.uploads.length, 1);
 });
 
 test("监测、手动扫描与保存共用目录队列和已确认的页长限制，保存不读旧缓存", async () => {

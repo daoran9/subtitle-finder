@@ -72,11 +72,14 @@ test("批量任务中断后恢复为等待继续", async () => {
         id: "task-1",
         videoPath: "E:\\Media\\Daria.S01E01.mkv",
         status: "searching",
+        reviewOnly: true,
         message: "正在搜索",
         automaticSavedHashes: ["a".repeat(64), "invalid"],
+        reviewSavedHashes: ["b".repeat(64), "invalid"],
         duplicateCount: 1,
         retryCount: 2,
       }],
+      batchSourceSnapshot: { source: "group:thunder,local,thunder", name: "两个源", other: "ignored" },
       batchOutput: { mode: "fixed", directory: "content://fixture/tree/output", label: "字幕", extra: true },
       batchStatus: "running",
       namingPreset: "jellyfin",
@@ -90,11 +93,14 @@ test("批量任务中断后恢复为等待继续", async () => {
     // 2.2 读取并核对恢复状态
     const restored = await store.readBatchState();
     assert.equal(restored.batchStatus, "paused");
+    assert.deepEqual(restored.batchSourceSnapshot, { source: "group:local,thunder", name: "两个源", accountId: "" });
     assert.deepEqual(restored.batchOutput, { mode: "fixed", directory: "content://fixture/tree/output", label: "字幕" });
     assert.equal(restored.batchTasks[0].status, "pending");
     assert.equal(restored.batchTasks[0].retryCount, 2);
     assert.equal(restored.batchTasks[0].duplicateCount, 1);
     assert.deepEqual(restored.batchTasks[0].automaticSavedHashes, ["a".repeat(64)]);
+    assert.deepEqual(restored.batchTasks[0].reviewSavedHashes, ["b".repeat(64)]);
+    assert.equal(restored.batchTasks[0].reviewOnly, true);
     assert.match(restored.batchTasks[0].message, /中断/);
     assert.equal(restored.namingPreset, "jellyfin");
     assert.equal(restored.batchSaveCount, 3);

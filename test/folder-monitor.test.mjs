@@ -115,6 +115,20 @@ test("扫描中暂停落盘，完整清单保持不变", async () => {
   assert.equal(ctx.disk.entries.length, 1);
 });
 
+test("监测保存前失败允许重试，重启保留来源组合与待办", async () => {
+  const sourceSnapshot = { name: "指定来源", source: "group:local,thunder" };
+  const ctx = fixture({ save: async () => { throw Object.assign(Error("未提交"), { notSubmitted: true }); } }, { sourceSnapshot });
+  await ctx.prepare();
+  await ctx.worker.run(20000);
+  assert.equal(ctx.disk.entries[0].status, "retry");
+  assert.equal(ctx.disk.enabled, true);
+  ctx.actions.save = async () => ({ saved: true });
+  await new FolderMonitor(ctx.disk, ctx.actions).run(800000);
+  assert.deepEqual(ctx.disk.config.sourceSnapshot, sourceSnapshot);
+  assert.equal(ctx.disk.entries[0].status, "saved");
+  assert.equal(ctx.disk.saved, 1);
+});
+
 test("写后响应丢失、写入时崩溃均暂停，重启不重发", async () => {
   let writing;
   const ctx = fixture({ save: async () => {

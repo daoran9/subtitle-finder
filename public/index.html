@@ -152,7 +152,8 @@
                   <label>每 <input type="number" id="monitorInterval" min="1" max="1440" required inputmode="numeric"> 分钟复查</label>
                   <button type="button" id="monitorApply" hidden>应用</button>
                 </div>
-                <label class="source-field">新监测来源<select id="monitorSource"><option value="all">综合搜索</option><option value="local">本地字幕库</option><option value="drive115">115 字幕库</option></select></label>
+                <label class="source-field">监测来源<select id="monitorSource"><option value="all">综合搜索</option><option value="local">本地字幕库</option><option value="drive115">115 字幕库</option></select></label>
+                <button type="button" id="applyMonitorSource" hidden>应用到当前监测</button>
                 <div class="section-actions">
                   <button type="button" id="monitorChoose">选择本地目录</button>
                   <button type="button" id="monitorCloud">选择 115 目录</button>
@@ -186,6 +187,7 @@
             <div id="batchPanel" class="batch-panel" hidden>
               <label class="batch-include" id="useCloudLabel" hidden><input type="checkbox" id="useCloudOutput" /> 批量存到指定 115 目录</label>
               <p id="cloudBatchNaming" class="muted" hidden></p>
+              <button type="button" class="secondary-button" id="applyBatchSource" hidden>将所选来源用于剩余任务</button>
               <div class="batch-settings batch-main">
                 <label>批量来源<select id="batchSource"><option value="all">综合搜索</option><option value="local">本地字幕库</option><option value="drive115">115 字幕库</option></select></label>
                 <label>
@@ -343,6 +345,15 @@
       </section>
     </main>
 
+    <dialog id="sourceEditor" aria-labelledby="sourceEditorTitle">
+      <header class="about-header"><h2 id="sourceEditorTitle">字幕源组合</h2><button type="button" id="groupClose">关闭</button></header>
+      <label>组合名称<input id="groupName" maxlength="40" placeholder="例如 常用中文"></label>
+      <div id="groupOptions"></div>
+      <p id="groupHint" class="muted">Addic7ed 仅单独查询。批量跳过 SubHD 和 TVSubtitles，自动保存还会跳过 AVSubtitles。缺少指纹或语言不支持时显示原因。</p>
+      <output aria-live="polite"></output>
+      <footer><button id="groupSave">保存</button><button id="groupUse">保存并选用</button></footer>
+    </dialog>
+    <details id="uploadRecovery" hidden><summary></summary><div aria-live="polite"></div></details>
     <div id="batchReviewModal" class="modal-backdrop" hidden>
       <section class="about-dialog batch-review-dialog" role="dialog" aria-modal="true" aria-labelledby="batchReviewTitle">
         <header class="about-header">
@@ -353,7 +364,30 @@
           </div>
           <button id="closeBatchReview" class="batch-review-secondary" type="button">关闭</button>
         </header>
-        <div id="batchReviewList" class="batch-review-list"></div>
+        <div class="review-workspace">
+          <div id="batchReviewList" class="batch-review-list"></div>
+          <aside id="reviewReader" hidden>
+            <div class="reader-top">
+              <button type="button" id="readerBack">返回列表</button>
+              <details id="readerDetails">
+                <summary title="展开或收起字幕详情"><strong id="readerTitle"></strong></summary>
+                <small id="readerMeta"></small>
+              </details>
+              <span id="readerPosition"></span>
+              <button type="button" id="readerOriginal">原文</button>
+              <button type="button" id="readerSearch" aria-controls="readerFind" aria-expanded="false">查找</button>
+            </div>
+            <form id="readerFind" hidden><input type="search" aria-label="查找字幕正文" placeholder="查找字幕正文"><button>查找下一个</button></form>
+            <button type="button" id="readerRetry" hidden>重新读取</button>
+            <pre id="readerText" tabindex="0"></pre>
+            <div class="reader-controls">
+              <button type="button" id="readerPrev">上一份</button>
+              <button type="button" id="readerCheck">勾选</button>
+              <button type="button" id="readerNext">下一份</button>
+              <button type="button" id="readerAdvance">勾选并下一份</button>
+            </div>
+          </aside>
+        </div>
         <footer class="about-footer">
           <button id="saveBatchReview" type="button">下载所选</button>
         </footer>
@@ -471,7 +505,6 @@
         <header class="about-header">
           <div>
             <h2 id="settingsTitle">设置</h2>
-            <p id="settingsPlatformLabel">扫描、转换与保存</p>
           </div>
           <button
             id="closeSettingsButton"
@@ -484,93 +517,118 @@
           </button>
         </header>
 
-        <div class="about-body settings-body">
-          <details id="sourceAccounts" hidden>
-            <summary>字幕源账号</summary>
-            <div class="account-row">
-              <strong>AVSubtitles</strong><span id="avStatus"></span>
-              <button type="button" data-account="login">登录</button>
-              <button type="button" data-account="verify">网站验证</button>
-              <button type="button" data-account="logout" hidden>退出</button>
-            </div>
-            <label><input id="rememberAv" type="checkbox"> 记住会话</label>
-            <div class="account-row">
-              <strong>Addic7ed</strong><span id="addicStatus"></span>
-              <button type="button" data-account="addicLogin">登录</button>
-              <button type="button" data-account="addicLogout" hidden>退出</button>
-            </div>
-            <label><input id="rememberAddic" type="checkbox" checked> 记住会话</label>
-            <div id="tokenSlot"></div>
-            <div class="account-row">
-              <label><input id="rememberToken" type="checkbox"> 记住 Token</label>
-              <button type="button" data-account="check">验证并使用</button>
-              <button type="button" data-account="forget" hidden>移除</button>
-            </div>
-            <div role="status" id="accountStatus"></div>
-          </details>
-          <label class="settings-field">
-            <span>字幕命名（本地和 115）</span>
-            <select id="namingPresetSelect">
-              <option value="same-name">视频同名 · 影片.srt</option>
-              <option value="original">保留字幕原名</option>
-              <option value="media-server">语言标记 · 影片.zh.srt</option>
-              <option value="emby">Emby</option>
-              <option value="jellyfin">Jellyfin</option>
-              <option value="plex">Plex</option>
-            </select>
-          </label>
-          <label class="toggle-row">
-            <span>自动简繁转换</span>
-            <input id="autoConvertChinese" type="checkbox" role="switch" />
-          </label>
-          <label class="settings-field" for="preferredChineseSelect">
-            <span>中文优先</span>
-            <select id="preferredChineseSelect">
-              <option value="zh-CN">简体优先</option>
-              <option value="zh-TW">繁体优先</option>
-            </select>
-          </label>
-          <label class="settings-field" for="subtitleExclusionKeywordsInput">
-            <span>字幕排除关键词</span>
-            <textarea id="subtitleExclusionKeywordsInput" rows="3" maxlength="4000" spellcheck="false" aria-describedby="subtitleExclusionHelp"></textarea>
-            <small id="subtitleExclusionHelp" class="muted">每行一个关键词，忽略大小写。搜索时检查标题和文件名，读取字幕后检查正文。</small>
-          </label>
-          <label class="settings-field" for="minSubtitleSizeInput">
-            <span>最小字幕体积（KB）</span>
-            <input id="minSubtitleSizeInput" type="number" min="0" step="1" required aria-describedby="minSubtitleSizeHelp" />
-            <small id="minSubtitleSizeHelp" class="muted">搜索和保存均按实际字幕文件大小过滤。填 0 关闭。</small>
-          </label>
-          <label class="toggle-row">
-            <span>仅保存匹配特征的字幕</span>
-            <input id="subtitleSaveFilterEnabled" type="checkbox" role="switch" aria-describedby="subtitleSaveFilterHelp" />
-          </label>
-          <label class="settings-field" for="subtitleSaveFilterKeywords">
-            <span>字幕保存特征</span>
-            <textarea id="subtitleSaveFilterKeywords" rows="5" maxlength="4000" spellcheck="false" aria-describedby="subtitleSaveFilterHelp"></textarea>
-            <small id="subtitleSaveFilterHelp" class="muted">每行一项，可删改或添加。开启后，正文命中任意一项才可保存到本地或 115。[括号说明] 匹配括号里的说明文字。</small>
-          </label>
-          <label class="settings-field" for="scanVideoExclusionRulesInput">
-            <span>视频文件名排除</span>
-            <textarea id="scanVideoExclusionRulesInput" rows="3" spellcheck="false" aria-describedby="scanVideoExclusionHelp" placeholder="*中字*&#10;*-C.*&#10;*-CHS.*"></textarea>
-            <small id="scanVideoExclusionHelp" class="muted">每行一条，按视频文件名或相对路径匹配。保存后重新扫描生效。</small>
-          </label>
-          <label class="settings-field" for="scanFolderExclusionRulesInput">
-            <span>文件夹名排除</span>
-            <textarea id="scanFolderExclusionRulesInput" rows="3" spellcheck="false" aria-describedby="scanFolderExclusionHelp" placeholder="Extras&#10;花絮"></textarea>
-            <small id="scanFolderExclusionHelp" class="muted">每行一条，按文件夹名或相对路径跳过整个子目录。</small>
-          </label>
-          <label class="settings-field" for="customDictionaryInput">
-            <span>自定义简繁词库</span>
-            <textarea id="customDictionaryInput" rows="4" spellcheck="false" placeholder="软件=軟件&#10;出租车=計程車"></textarea>
-          </label>
-          <label id="contextMenuSetting" class="toggle-row" hidden>
-            <span>Windows 右键查字幕</span>
-            <input id="contextMenuToggle" type="checkbox" />
-          </label>
-          <p id="settingsMessage" class="settings-message" aria-live="polite"></p>
+        <div class="settings-tabs" role="tablist" aria-label="设置分类">
+          <button type="button" role="tab" id="tab-general" aria-controls="panel-general" aria-selected="true" tabindex="0">常规</button>
+          <button type="button" role="tab" id="tab-sources" aria-controls="panel-sources" aria-selected="false" tabindex="-1">字幕源</button>
+          <button type="button" role="tab" id="tab-processing" aria-controls="panel-processing" aria-selected="false" tabindex="-1">字幕处理</button>
+          <button type="button" role="tab" id="tab-scanning" aria-controls="panel-scanning" aria-selected="false" tabindex="-1">视频扫描</button>
         </div>
-
+        <div class="about-body settings-body">
+          <section role="tabpanel" id="panel-general" aria-labelledby="tab-general">
+            <label class="settings-field">
+              <span>字幕命名（本地和 115）</span>
+              <select id="namingPresetSelect">
+                <option value="same-name">视频同名 · 影片.srt</option>
+                <option value="original">保留字幕原名</option>
+                <option value="media-server">语言标记 · 影片.zh.srt</option>
+                <option value="emby">Emby</option>
+                <option value="jellyfin">Jellyfin</option>
+                <option value="plex">Plex</option>
+              </select>
+            </label>
+            <label id="contextMenuSetting" class="toggle-row" hidden>
+              <span>Windows 右键查字幕</span>
+              <input id="contextMenuToggle" type="checkbox" />
+            </label>
+          </section>
+          <section role="tabpanel" id="panel-sources" aria-labelledby="tab-sources" hidden>
+            <section class="group-manager">
+              <div class="group-heading"><h3>字幕源组合</h3><button type="button" id="groupNew">＋ 新建</button></div>
+              <div id="groupList"></div>
+              <p id="groupNotice" role="status"></p>
+            </section>
+            <section id="sourceAccounts" hidden>
+              <h3>字幕源账号</h3>
+              <details id="avAccount">
+                <summary>AVSubtitles<span id="avStatus"></span></summary>
+                <div class="account-row">
+                  <button type="button" data-account="login">登录</button>
+                  <button type="button" data-account="verify">网站验证</button>
+                  <button type="button" data-account="logout" hidden>退出</button>
+                </div>
+                <label><input id="rememberAv" type="checkbox"> 记住会话</label>
+              </details>
+              <details id="addicAccount">
+                <summary>Addic7ed<span id="addicStatus"></span></summary>
+                <div class="account-row">
+                  <button type="button" data-account="addicLogin">登录</button>
+                  <button type="button" data-account="addicLogout" hidden>退出</button>
+                </div>
+                <label><input id="rememberAddic" type="checkbox" checked> 记住会话</label>
+              </details>
+              <details id="assrtAccount">
+                <summary>ASSRT<span id="assrtStatus"></span></summary>
+                <div id="tokenSlot"></div>
+                <div class="account-row">
+                  <label><input id="rememberToken" type="checkbox"> 记住 Token</label>
+                  <button type="button" data-account="check">验证并使用</button>
+                  <button type="button" data-account="forget" hidden>移除</button>
+                </div>
+              </details>
+              <div role="status" id="accountStatus"></div>
+            </section>
+          </section>
+          <section role="tabpanel" id="panel-processing" aria-labelledby="tab-processing" hidden>
+            <label class="toggle-row">
+              <span>自动简繁转换</span>
+              <input id="autoConvertChinese" type="checkbox" role="switch" />
+            </label>
+            <label class="settings-field" for="preferredChineseSelect">
+              <span>中文优先</span>
+              <select id="preferredChineseSelect">
+                <option value="zh-CN">简体优先</option>
+                <option value="zh-TW">繁体优先</option>
+              </select>
+            </label>
+            <label class="settings-field" for="subtitleExclusionKeywordsInput">
+              <span>字幕排除关键词</span>
+              <textarea id="subtitleExclusionKeywordsInput" rows="3" maxlength="4000" spellcheck="false" aria-describedby="subtitleExclusionHelp"></textarea>
+              <small id="subtitleExclusionHelp" class="muted">每行一个关键词，忽略大小写。搜索时检查标题和文件名，读取字幕后检查正文。</small>
+            </label>
+            <label class="settings-field" for="minSubtitleSizeInput">
+              <span>最小字幕体积（KB）</span>
+              <input id="minSubtitleSizeInput" type="number" min="0" step="1" required aria-describedby="minSubtitleSizeHelp" />
+              <small id="minSubtitleSizeHelp" class="muted">搜索和保存均按实际字幕文件大小过滤。填 0 关闭。</small>
+            </label>
+            <label class="toggle-row">
+              <span>仅保存匹配特征的字幕</span>
+              <input id="subtitleSaveFilterEnabled" type="checkbox" role="switch" aria-describedby="subtitleSaveFilterHelp" />
+            </label>
+            <label class="settings-field" for="subtitleSaveFilterKeywords">
+              <span>字幕保存特征</span>
+              <textarea id="subtitleSaveFilterKeywords" rows="5" maxlength="4000" spellcheck="false" aria-describedby="subtitleSaveFilterHelp"></textarea>
+              <small id="subtitleSaveFilterHelp" class="muted">每行一项，可删改或添加。开启后，正文命中任意一项才可保存到本地或 115。[括号说明] 匹配括号里的说明文字。</small>
+            </label>
+            <label class="settings-field" for="customDictionaryInput">
+              <span>自定义简繁词库</span>
+              <textarea id="customDictionaryInput" rows="4" spellcheck="false" placeholder="软件=軟件&#10;出租车=計程車"></textarea>
+            </label>
+          </section>
+          <section role="tabpanel" id="panel-scanning" aria-labelledby="tab-scanning" hidden>
+            <label class="settings-field" for="scanVideoExclusionRulesInput">
+              <span>视频文件名排除</span>
+              <textarea id="scanVideoExclusionRulesInput" rows="3" spellcheck="false" aria-describedby="scanVideoExclusionHelp" placeholder="*中字*&#10;*-C.*&#10;*-CHS.*"></textarea>
+              <small id="scanVideoExclusionHelp" class="muted">每行一条，按视频文件名或相对路径匹配。保存后重新扫描生效。</small>
+            </label>
+            <label class="settings-field" for="scanFolderExclusionRulesInput">
+              <span>文件夹名排除</span>
+              <textarea id="scanFolderExclusionRulesInput" rows="3" spellcheck="false" aria-describedby="scanFolderExclusionHelp" placeholder="Extras&#10;花絮"></textarea>
+              <small id="scanFolderExclusionHelp" class="muted">每行一条，按文件夹名或相对路径跳过整个子目录。</small>
+            </label>
+          </section>
+        </div>
         <footer class="about-footer settings-footer">
+          <p id="settingsMessage" class="settings-message" aria-live="polite"></p>
           <button id="saveSettingsButton" type="button">保存</button>
         </footer>
       </section>

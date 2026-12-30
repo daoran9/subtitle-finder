@@ -432,6 +432,77 @@ test("AVSubtitles 遇到 403、429、503、超时或普通网页不会锁定日�
   });
 });
 
+test("启动前核对组合在手选、自动保存、本地与云端监测中的来源资格", async () => {
+  const { hasBatchSource } = await import("../public/source-groups.js");
+  assert.equal(hasBatchSource("group:tvsubtitles,subhd"), false);
+  assert.equal(hasBatchSource("group:avsubtitles,subhd"), true);
+  assert.equal(hasBatchSource("group:avsubtitles,subhd", { automatic: true }), false);
+  assert.equal(hasBatchSource("group:shooter", { automatic: true }), true);
+  assert.equal(hasBatchSource("group:shooter", { automatic: true, cloudMonitor: true }), false);
+  assert.equal(hasBatchSource("group:local,shooter", { automatic: true, cloudMonitor: true }), true);
+});
+
+test("组合仅调用所选来源，顺序不影响缓存，批量和监测跳过受限项", async () => {
+  const calls = [];
+  await withSourceServer(url => {
+    calls.push(new URL(url).hostname);
+    return Response.json({ code: 0, result: "ok", data: [] });
+  }, async get => {
+    const search = source => get("/api/search?q=ABC-001&source=" + source);
+    assert.ok((await search("group:")).error);
+    assert.ok((await search("group:addic7ed")).error);
+    assert.ok((await search("group:unknown")).error);
+    const offline = await search("group:local,shooter,thunder-fingerprint");
+    assert.equal(offline.sourceStats.length, 3);
+    assert.equal(calls.length, 0);
+    const mixed = await search("group:local,thunder");
+    assert.ok(calls.length && calls.every(host => host === "api-shoulei-ssl.xunlei.com"));
+    assert.deepEqual(mixed.sourceStats.map(s => s.source).sort(), ["local", "thunder"]);
+    const before = calls.length;
+    assert.ok((await search("group:thunder,local")).cached);
+    const auto = await search("group:avsubtitles,subhd,tvsubtitles&batch=1&automatic=1");
+    assert.equal(auto.sourceStats.length, 3);
+    assert.ok(auto.sourceStats.every(s => s.status === "skipped"));
+    assert.equal(calls.length, before);
+    const sourceChoices = { single: "set-a", batch: "set-b", monitor: "local",
+      groups: [{ id: "set-a", name: "常用", members: ["thunder", "local"] }, { id: "set-b", name: "库", members: ["local"] }] };
+    const put = body => get("/api/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.ok((await put({ sourceChoices })).saved);
+    await put({ settings: { minSubtitleSizeKb: 2 } });
+    assert.equal((await get("/api/settings")).settings.sourceChoices.batch, "set-b");
+    assert.ok((await put({ sourceChoices: { groups: [{ id: "set-b", name: "空", members: [] }] } })).error);
+  });
+});
+
+test("迅雷和射手共用内容分类，种子与二进制不误报网页，误标 MIME 允许安全排版", async () => {
+  const url = "https://subtitle.example/test.srt";
+  const fake = Buffer.concat([Buffer.from("d4:infod12:piece lengthi20e6:pieces8000:"), Buffer.alloc(8000, 1), Buffer.from("ee")]);
+  fake.write("<A!", 6203);
+  const srt = "1\n00:00:01,000 --> 00:00:02,000\n<i>" + "正文".repeat(4500) + "</i>\n";
+  let file;
+  await withSourceServer(address => {
+    if (address === url || String(address) === url) return file();
+    if (String(address).includes("shooter.cn")) return Response.json([{ Files: [{ Link: url, Ext: "srt" }] }]);
+    return Response.json({ code: 0, result: "ok", data: [{ name: "Example.srt", url, ext: "srt", languages: ["简体中文"] }] });
+  }, async get => {
+    for (const source of ["thunder", "shooter"]) {
+      const { results: [{ id }] } = await get("/api/search?q=Example&shooterHash=mock&source=" + source);
+      const read = () => get("/api/validate?id=" + id);
+      file = () => new Response(fake);
+      assert.match((await read()).detail, /BT 种子/);
+      file = () => new Response(Buffer.concat([Buffer.from("d4:infod5:filesl70000:"), Buffer.alloc(70000, 65),
+        Buffer.from("e12:piece lengthi16384e6:pieces20:<A>01234567890123456ee")]), { headers: { "Content-Type": "text/html" } });
+      assert.match((await read()).detail, /BT 种子/);
+      file = () => new Response(Buffer.alloc(8000, 1));
+      assert.equal((await read()).failureKind, "invalid");
+      file = () => html(srt + "<script>alert(1)</script>");
+      assert.equal((await read()).failureKind, "webpage");
+      file = () => html(srt);
+      assert.equal((await read()).valid, true);
+    }
+  });
+});
+
 test("其他来源分清无直链、网页、验证、坏字幕和误标 MIME，不套用 AVSubtitles 日限额", async () => {
   const srt = "1\n00:00:01,000 --> 00:00:02,000\n" + "正文".repeat(4000) + "\n";
   const responses = [

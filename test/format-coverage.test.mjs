@@ -8,6 +8,14 @@ import { markupToSrt } from "../lib/subtitle-markup.mjs";
 import { findExistingSubtitles } from "../public/media-library.js";
 import { buildSubtitleBaseName } from "../public/subtitle-rules.js";
 
+test("误标网页的无编号字幕仍校验时间轴，禁止夹带网页", () => {
+  const options = { fileName: "example.srt", contentType: "text/html" };
+  const text = "00:00:01.000  -->  00:00:02.000\r\n  <i>这是一段字幕</i>\r\n";
+  assert.equal(validateSubtitleText(text, options).valid, true);
+  assert.equal(validateSubtitleText(text + "<iframe src='test'></iframe>", options).reason, "html");
+  assert.equal(validateSubtitleText("普通文字", options).valid, false);
+});
+
 const sami = '<!-- subtitle -->\n<SAMI><HEAD><STYLE><!-- .track2 {lang:ja-JP;} --></STYLE></HEAD><BODY>' +
   '<SYNC Start=1000><P Class=ENCC>Hello<P Class=track2>こんにちは<BR>世界' +
   '<SYNC Start=2000><P Class=ENCC>Bye<SYNC Start=3500><P Class=track2>&nbsp;</BODY></SAMI>';
